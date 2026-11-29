@@ -92,7 +92,8 @@ pub(crate) fn looks_personal_name(name: &str) -> bool {
         "employee", "emp", "customer", "client", "contact", "user", "staff", "person", "patient",
         "student", "manager", "owner", "agent", "rep", "representative", "salesperson",
         "salesman", "requester", "assignee", "approver", "buyer", "seller", "member", "applicant",
-        "cashier", "technician", "supervisor", "first", "last", "full", "middle",
+        "cashier", "technician", "supervisor", "head", "lead", "reviewer", "handler", "preparer",
+        "auditor", "inspector", "driver", "recruiter", "interviewer", "first", "last", "full", "middle",
     ];
     const QUALIFIER: &[&str] = &[
         "id", "code", "count", "type", "no", "number", "segment", "group", "category", "status",
@@ -108,6 +109,10 @@ pub(crate) fn looks_personal_name(name: &str) -> bool {
     if t.iter().any(|w| QUALIFIER.contains(&w.as_str())) {
         return false;
     }
+    // "Approved_By", "Handled_By", "Assigned_To"
+    if t.len() >= 2 && (t.last().map(|w| w == "by").unwrap_or(false) || (t.contains(&"assigned".to_string()) && t.contains(&"to".to_string()))) {
+        return true;
+    }
     if t.len() == 1 && t[0] == "name" {
         return true;
     }
@@ -118,6 +123,62 @@ pub(crate) fn looks_personal_name(name: &str) -> bool {
     }
     // "SalesRep", "Account Manager", "Employee"
     PERSON.contains(&t[t.len() - 1].as_str()) && !["first", "last", "full", "middle"].contains(&t[t.len() - 1].as_str())
+}
+
+/// Common given names (international + Filipino/Spanish + Asian romanized).
+const FIRST_NAMES: &[&str] = &[
+    "aaron", "abigail", "adam", "adrian", "ahmed", "aisha", "alan", "albert", "alex", "alexander", "alice", "alicia", "allan", "alma", "amanda", "amir", "amy", "ana", "andrea", "andrew", "angel", "angela", "angelica", "anita", "ann", "anna", "anne", "anthony", "antonio", "april", "arnel", "arthur", "arturo", "ashley", "barbara", "bea", "ben", "benjamin", "bernard", "beth", "betty", "bianca", "bill", "bob", "brandon", "brian", "bruce", "camille", "carl", "carla", "carlo", "carlos", "carmen", "carol", "caroline", "catherine", "cecilia", "charles", "charlie", "charlotte", "chen", "cherry", "chris", "christian", "christine", "christopher", "cindy", "claire", "clara", "daniel", "danilo", "david", "dennis", "diana", "diego", "dolores", "donald", "donna", "dorothy", "edgar", "eduardo", "edward", "edwin", "elena", "elizabeth", "ella", "elsa", "emily", "emma", "eric", "erika", "ernesto", "eva", "fatima", "felix", "fernando", "francis", "francisco", "frank", "gabriel", "gary", "george", "gerald", "gina", "gloria", "grace", "greg", "hannah", "hans", "harold", "harry", "hassan", "helen", "henry", "hiro", "hiroshi", "ian", "imelda", "irene", "isabel", "ivan", "jack", "jacob", "james", "jane", "janet", "jasmine", "jason", "javier", "jean", "jeff", "jennifer", "jenny", "jerome", "jessica", "jesus", "jim", "joan", "joe", "john", "jonathan", "jorge", "jose", "joseph", "josephine", "joshua", "joy", "juan", "judy", "julia", "julie", "justin", "karen", "kate", "katherine", "kelly", "ken", "kenji", "kevin", "kim", "kimberly", "laura", "lauren", "lea", "lee", "leo", "liam", "lily", "linda", "lisa", "liza", "lorna", "louis", "lucas", "lucia", "luis", "luz", "lyn", "maria", "marco", "marcus", "margaret", "maria", "marie", "mario", "mark", "marta", "martin", "mary", "matthew", "maya", "mei", "melissa", "michael", "michelle", "miguel", "mike", "ming", "mohammed", "monica", "nancy", "natalie", "nathan", "nicole", "noah", "nora", "olivia", "omar", "oscar", "pablo", "pamela", "paolo", "patricia", "patrick", "paul", "pedro", "peter", "priya", "rachel", "rafael", "raj", "ramon", "raul", "rebecca", "ricardo", "richard", "rico", "robert", "roberto", "rodrigo", "rosa", "rose", "ruby", "ryan", "sam", "samuel", "sandra", "sara", "sarah", "scott", "sean", "sharon", "sofia", "sophia", "stephen", "steven", "susan", "tariq", "teresa", "thomas", "tim", "tina", "tom", "tony", "victor", "victoria", "vincent", "wei", "william", "yuki", "yusuf", "zara",
+];
+
+/// Values that look like people's names: 2–3 capitalised words (or "Last, First")
+/// where the given name is a common first name, for most distinct values.
+pub(crate) fn looks_like_people(vals: &[&str]) -> bool {
+    let distinct: std::collections::BTreeSet<&str> = vals.iter().copied().take(5000).collect();
+    if distinct.is_empty() {
+        return false;
+    }
+    let person = |v: &&str| {
+        let (first, rest) = match v.split_once(',') {
+            Some((last, first)) => (first.trim(), last.trim()),
+            None => match v.split_once(' ') {
+                Some((f, r)) => (f.trim(), r.trim()),
+                None => return false,
+            },
+        };
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let cap = |w: &str| w.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) && w.chars().all(|c| c.is_alphabetic() || c == '.' || c == '-' || c == '\'');
+        !words.is_empty()
+            && words.len() <= 2
+            && words.iter().all(|w| cap(w))
+            && cap(first)
+            && FIRST_NAMES.contains(&first.trim_end_matches('.').to_lowercase().as_str())
+    };
+    let hits = distinct.iter().filter(|v| person(v)).count();
+    hits * 2 >= distinct.len() && hits >= 1
+}
+
+/// Free text that mentions a person ("Follow up with Liza Flores") or an email.
+fn mentions_people(vals: &[&str]) -> bool {
+    let distinct: std::collections::BTreeSet<&str> = vals.iter().copied().take(5000).collect();
+    let hit = |v: &&str| {
+        if v.split_whitespace().any(|w| w.contains('@') && w.contains('.')) {
+            return true;
+        }
+        let w: Vec<&str> = v.split(|c: char| !c.is_alphabetic() && c != '-' && c != '\x27').filter(|x| !x.is_empty()).collect();
+        w.windows(2).any(|p| {
+            FIRST_NAMES.contains(&p[0].to_lowercase().as_str())
+                && p[0].chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+                && p[1].chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+        })
+    };
+    let n = distinct.iter().filter(|v| hit(v)).count();
+    n > 0 && n * 10 >= distinct.len() * 3
+}
+
+/// Columns of free text: never show their values.
+fn free_text_name(name: &str) -> bool {
+    let t = name_tokens(name);
+    t.iter().any(|w| matches!(w.as_str(), "note" | "notes" | "comment" | "comments" | "remark" | "remarks" | "description" | "details" | "memo" | "feedback" | "message" | "narrative" | "reason" | "explanation"))
 }
 
 fn looks_personal_values(vals: &[&str]) -> bool {
@@ -140,22 +201,28 @@ fn looks_personal_values(vals: &[&str]) -> bool {
 fn profile(c: &crate::Column, strict: bool, issue_kinds: &BTreeMap<String, usize>) -> ColumnProfile {
     let n = c.data.len();
     let blanks = n - c.data.nonnull();
-    if c.name == "DQ_Issues" {
-        let flagged = c.data.nonnull();
-        let mut sorted: Vec<(&String, &usize)> = issue_kinds.iter().collect();
+    if matches!(c.name.as_str(), "DQ_Issues" | "DQ_Repairs" | "DQ_Status") {
+        let want_repair = c.name == "DQ_Repairs";
+        let mut sorted: Vec<(&String, &usize)> = issue_kinds
+            .iter()
+            .filter(|(k, _)| c.name == "DQ_Status" || (crate::severity(k) == crate::Severity::Repair) == want_repair)
+            .collect();
         sorted.sort_by(|a, b| b.1.cmp(a.1));
         let kinds: Vec<String> = sorted.iter().take(14).map(|(k, v)| format!("{k} ({})", thousands(**v))).collect();
-        return ColumnProfile {
-            name: c.name.clone(),
-            type_label: "Text".into(),
-            blanks,
-            distinct: 0,
-            description: format!(
-                "data-quality flags; blank = row passed every check; {} row(s) flagged; kinds: {}",
-                thousands(flagged),
-                if kinds.is_empty() { "none".into() } else { kinds.join(", ") }
-            ),
+        let description = match c.name.as_str() {
+            "DQ_Status" => {
+                let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for i in 0..n {
+                    if let Some(s) = c.data.text_at(i) {
+                        *counts.entry(s).or_default() += 1;
+                    }
+                }
+                format!("row status: {}", counts.iter().map(|(k, v)| format!("{k} {}", thousands(*v))).collect::<Vec<_>>().join(", "))
+            }
+            "DQ_Issues" => format!("problems still in the data (warnings and errors); blank = no problem; {} row(s); kinds: {}", thousands(c.data.nonnull()), if kinds.is_empty() { "none".into() } else { kinds.join(", ") }),
+            _ => format!("what DataPrep filled or corrected (not problems); {} row(s); kinds: {}", thousands(c.data.nonnull()), if kinds.is_empty() { "none".into() } else { kinds.join(", ") }),
         };
+        return ColumnProfile { name: c.name.clone(), type_label: "Text".into(), blanks, distinct: 0, description };
     }
     let (distinct, description) = match &c.data {
         ColumnData::Bool(v) => {
@@ -209,8 +276,8 @@ fn profile(c: &crate::Column, strict: bool, issue_kinds: &BTreeMap<String, usize
             let distinct = freq.len();
             let mut by_freq: Vec<(&str, usize)> = freq.into_iter().collect();
             by_freq.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-            let personal = looks_personal_name(&c.name) || looks_personal_values(&vals);
-            let categorical = distinct <= 50 && (distinct as f64) <= 0.5 * vals.len().max(1) as f64;
+            let personal = looks_personal_name(&c.name) || looks_personal_values(&vals) || looks_like_people(&vals) || mentions_people(&vals);
+            let categorical = !free_text_name(&c.name) && distinct <= 50 && (distinct as f64) <= 0.5 * vals.len().max(1) as f64;
             let d = if vals.is_empty() {
                 "no values".into()
             } else if categorical && !personal && !strict {
@@ -295,7 +362,7 @@ fn schema_block(tables: &[TableSummary]) -> String {
     s
 }
 
-pub(crate) fn build_prompt(tables: &[TableSummary], ctx: &Ctx, pctx: &PromptContext, flagged_rows: usize) -> String {
+pub(crate) fn build_prompt(tables: &[TableSummary], ctx: &Ctx, pctx: &PromptContext, flagged_rows: usize, repaired_rows: usize) -> String {
     let domain = if pctx.domain.trim().is_empty() { "Not specified — infer the most likely domain from the column names".to_string() } else { pctx.domain.trim().to_string() };
     let goal = if pctx.goal.trim().is_empty() { "Not specified — propose the most valuable KPIs and trends for this data".to_string() } else { pctx.goal.trim().to_string() };
     let data_tables: Vec<&TableSummary> = tables.iter().filter(|t| !t.role.starts_with("report")).collect();
@@ -306,7 +373,10 @@ pub(crate) fn build_prompt(tables: &[TableSummary], ctx: &Ctx, pctx: &PromptCont
 
     let mut known = Vec::new();
     if flagged_rows > 0 {
-        known.push(format!("- {} row(s) carry data-quality flags in the `DQ_Issues` column (blank = clean). Kinds are listed in the schema above.", thousands(flagged_rows)));
+        known.push(format!("- {} row(s) have a warning or error: `DQ_Status` is Warning/Error and `DQ_Issues` says why (kinds are listed in the schema above).", thousands(flagged_rows)));
+    }
+    if repaired_rows > 0 {
+        known.push(format!("- {} row(s) were repaired by the pipeline (`DQ_Repairs`); these are corrections, not open problems.", thousands(repaired_rows)));
     }
     if !ctx.rejected.is_empty() {
         known.push(format!("- {} value(s) could not be converted and were left blank; they are listed in `rejected_values.csv`.", thousands(ctx.rejected.len())));
@@ -364,12 +434,12 @@ Act as an expert Power BI Architect and Data Analyst. Based on the schema below,
    - The star schema to build from these tables (relationships, cardinality, filter direction), using my exact table and column names.
 2. **Essential DAX Measures:**
    - Copy-pasteable DAX code for 6–8 high-value KPIs (including totals, averages, MoM/YoY comparisons, and ratios relevant to my domain).
-   - Measures should respect the `DQ_Issues` column where it matters (e.g. a toggle to exclude flagged rows).
+   - Measures should respect `DQ_Status` where it matters (e.g. a toggle to exclude rows with Warning/Error).
 3. **Dashboard Layout & Visual Specifications (Page by Page):**
    - **Top Row (KPI Cards):** Which measures to place at the top.
    - **Main Charts:** Exact Power BI visual types (e.g., Clustered Bar, Line Chart, Matrix), which columns go into the X-axis, Y-axis, and Legend, and any sorting rules.
    - **Slicers & Filters:** Which fields to turn into slicers for clean interactivity.
-   - A small **Data Quality** page based on `DQ_Issues`.
+   - A small **Data Quality** page based on `DQ_Status`, `DQ_Issues` and `DQ_Repairs`.
 4. **Power BI Setup Tips:**
    - Formatting rules (currency, percentages, conditional formatting) and performance tips specific to this structure.
    - Point out anything in the schema that limits what can be measured.
@@ -463,6 +533,12 @@ mod tests {
         assert!(!looks_personal_name("Department"));
         assert!(!looks_personal_name("Region"));
         assert!(!looks_personal_values(&["2024-01-15", "2023-12-01"]));
+        assert!(looks_personal_name("Approved_By"));
+        assert!(looks_personal_name("Assigned_To"));
+        assert!(looks_personal_name("Store_Head"));
+        assert!(looks_like_people(&["Liza Flores", "Ramon Torres"]));
+        assert!(looks_like_people(&["Santos, Maria", "Joy Mendoza", "Kevin Ramos"]));
+        assert!(!looks_like_people(&["Office Supplies", "North America", "Closed Won"]));
         assert!(looks_personal_values(&["+63 912 345 6789", "0917-123-4567"]));
     }
 }

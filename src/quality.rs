@@ -140,41 +140,80 @@ pub(crate) fn dedupe(tables: &mut [Table], ctx: &mut Ctx) {
         let mut keep = vec![true; n];
         if let (Some(k), true) = (t.key, ctx.opts.dedupe_on_key) {
             let mut first: HashMap<String, usize> = HashMap::new();
-            let (mut exact, mut conflicting) = (0, 0);
+            let (mut exact, mut conflicting, mut kept) = (0, 0, 0);
+            let mut flag: Vec<(usize, usize, String)> = Vec::new();
             for i in 0..n {
                 let Some(v) = key_value(&t.columns[k].data, i) else { continue };
                 match first.get(&v) {
                     Some(&f) => {
-                        keep[i] = false;
-                        let same = t.columns.iter().all(|c| c.data.display(i) == c.data.display(f) || ncol(&c.name).starts_with("source"));
-                        if same { exact += 1 } else { conflicting += 1 }
+                        let differing: Vec<String> = t
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, c)| *j != k && !ncol(&c.name).starts_with("source") && c.data.display(i) != c.data.display(f))
+                            .map(|(_, c)| c.name.clone())
+                            .collect();
+                        if differing.is_empty() {
+                            keep[i] = false;
+                            exact += 1;
+                            ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("exact copy of {}", t.origin[f])));
+                        } else if differing.len() <= 2 {
+                            keep[i] = false; // near-duplicate: same record with a small edit
+                            conflicting += 1;
+                            ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("same {} as {} with different {} — first occurrence kept", t.columns[k].name, t.origin[f], differing.join(", "))));
+                        } else {
+                            // many values differ: probably a separate record (e.g. a line item) — keep both
+                            kept += 1;
+                            flag.push((i, f, differing.join(", ")));
+                        }
                     }
                     None => {
                         first.insert(v, i);
                     }
                 }
             }
+            let kname = t.columns[k].name.clone();
+            for (i, f, cols) in &flag {
+                t.issues[*i].push(format!("Duplicate {kname}: same {kname} as {} but different {cols} — kept, check whether it is a separate record", t.origin[*f]));
+            }
+            if kept > 0 {
+                ctx.notes.push(format!("Table '{}': {kept} row(s) share a {kname} with another row but differ in several columns — kept and flagged (they may be separate line items).", t.name));
+            }
             let removed = exact + conflicting;
             if removed > 0 {
-                let kname = t.columns[k].name.clone();
                 ctx.notes.push(format!(
-                    "Table '{}': removed {removed} row(s) repeating a {kname} ({exact} exact copies, {conflicting} with some differing values — the first occurrence was kept).",
+                    "Table '{}': removed {removed} row(s) repeating a {kname} ({exact} exact copies, {conflicting} near-copies differing in 1–2 columns — the first occurrence was kept).",
                     t.name
                 ));
                 ctx.applied(&format!("Duplicate rows removed (same {kname})"), removed);
             }
-        } else if ctx.opts.drop_duplicates {
-            let mut seen = HashSet::new();
+        } else {
+            // no ID column: exact copies are removed only if asked, otherwise flagged
+            let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
+            let mut dup = 0;
             for i in 0..n {
-                let sig: Vec<String> = t.columns.iter().map(|c| c.data.display(i)).collect();
-                if !seen.insert(sig) {
-                    keep[i] = false;
+                let sig: Vec<String> = t.columns.iter().filter(|c| !ncol(&c.name).starts_with("source")).map(|c| c.data.display(i)).collect();
+                match seen.get(&sig) {
+                    Some(&f) => {
+                        dup += 1;
+                        if ctx.opts.drop_duplicates {
+                            keep[i] = false;
+                            ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("exact copy of {}", t.origin[f])));
+                        } else {
+                            let o = t.origin[f].clone();
+                            t.issues[i].push(format!("Duplicate row: exact copy of {o} (no ID column, so it was kept)"));
+                        }
+                    }
+                    None => {
+                        seen.insert(sig, i);
+                    }
                 }
             }
-            let removed = keep.iter().filter(|k| !**k).count();
-            if removed > 0 {
-                ctx.notes.push(format!("Table '{}': removed {removed} exact duplicate row(s).", t.name));
-                ctx.applied("Exact duplicate rows removed", removed);
+            if dup > 0 && ctx.opts.drop_duplicates {
+                ctx.notes.push(format!("Table '{}': removed {dup} exact duplicate row(s).", t.name));
+                ctx.applied("Exact duplicate rows removed", dup);
+            } else if dup > 0 {
+                ctx.notes.push(format!("Table '{}': {dup} row(s) are exact copies of an earlier row — flagged, not removed (tick \"Remove exact duplicate rows\" to remove them).", t.name));
             }
         }
         if keep.iter().any(|k| !k) {
@@ -440,8 +479,27 @@ pub(crate) fn fill_from_related_columns(tables: &mut [Table], ctx: &mut Ctx) {
     }
 }
 
+/// Find a numeric column for a role: exact names first, then by pattern
+/// ("Disc_Pct", "Net_Amount", "Qty_Sold", "Unit_Price_USD").
 fn find_any(t: &Table, names: &[&str]) -> Option<usize> {
-    names.iter().find_map(|n| t.find(n).filter(|&j| t.columns[j].data.is_numeric()))
+    let numeric = |j: &usize| t.columns[*j].data.is_numeric();
+    if let Some(j) = names.iter().find_map(|n| t.find(n).filter(numeric)) {
+        return Some(j);
+    }
+    let role = names[0];
+    (0..t.columns.len()).filter(numeric).find(|&j| role_matches(role, &ncol(&t.columns[j].name)))
+}
+
+fn role_matches(role: &str, n: &str) -> bool {
+    let has = |s: &str| n.contains(s);
+    match role {
+        "quantity" => (has("qty") || has("quantity") || n == "pcs" || n == "pieces") && !has("price") && !has("amount"),
+        "unitprice" => has("price") && !has("total") && !has("disc"),
+        "discount" => (n.starts_with("disc") || has("discount")) && !has("amount") && !has("value"),
+        "revenue" => ["amount", "revenue", "sales", "linetotal", "total"].iter().any(|e| n.ends_with(e))
+            && !["qty", "price", "disc", "cost", "tax", "count"].iter().any(|x| has(x)),
+        _ => false,
+    }
 }
 
 const QTY: &[&str] = &["quantity", "qty", "units", "unitssold", "quantitysold"];
@@ -520,7 +578,7 @@ pub(crate) fn check_formulas(tables: &mut [Table], ctx: &mut Ctx) {
         let (qmed, pmed) = (positive_median(t, q), positive_median(t, p));
         let valid = |v: f64, med: f64| v > 0.0 && (med <= 0.0 || v <= 50.0 * med);
         let pn2 = pn.clone();
-        let (mut fill_r, mut fill_q, mut bad) = (0, 0, 0);
+        let (mut fill_r, mut fill_q, mut bad, mut unverified) = (0, 0, 0, 0);
         let (mut fix_p, mut fix_q, mut fix_r) = (0, 0, 0);
         for i in 0..n {
             let rv = t.columns[r].data.f64_at(i);
@@ -567,18 +625,33 @@ pub(crate) fn check_formulas(tables: &mut [Table], ctx: &mut Ctx) {
                     t.issues[i].push(format!("Mismatch {rn}: {} but {formula} = {}", crate::fmt_float(rv), crate::fmt_float((e * 100.0).round() / 100.0)));
                     bad += 1;
                 }
-                (None, Some(rv)) if t.columns[q].data.is_null(i) => {
-                    let pv = t.columns[p].data.f64_at(i);
-                    let dv = match d { Some(d) => t.columns[d].data.f64_at(i), None => Some(0.0) };
-                    if let (Some(pv), Some(dv)) = (pv, dv) {
-                        if pv > 0.0 && dv < 1.0 {
-                            let qv = rv / (pv * (1.0 - dv));
-                            if (qv - qv.round()).abs() < 0.01 && qv.round() > 0.0 {
-                                t.columns[q].data.set_f64(i, qv.round());
-                                t.issues[i].push(format!("Filled {qn}: computed from {rn}"));
-                                fill_q += 1;
+                (None, Some(rv)) => {
+                    let mut filled = false;
+                    if t.columns[q].data.is_null(i) {
+                        let pv = t.columns[p].data.f64_at(i);
+                        let dv = match d { Some(d) => t.columns[d].data.f64_at(i), None => Some(0.0) };
+                        if let (Some(pv), Some(dv)) = (pv, dv) {
+                            if pv > 0.0 && dv < 1.0 {
+                                let qv = rv / (pv * (1.0 - dv));
+                                if (qv - qv.round()).abs() < 0.01 && qv.round() > 0.0 {
+                                    t.columns[q].data.set_f64(i, qv.round());
+                                    t.issues[i].push(format!("Filled {qn}: computed from {rn}"));
+                                    fill_q += 1;
+                                    filled = true;
+                                }
                             }
                         }
+                    }
+                    if !filled {
+                        // can't be checked: say so instead of staying silent
+                        let missing: Vec<String> = [Some(q), Some(p), d]
+                            .into_iter()
+                            .flatten()
+                            .filter(|&c| t.columns[c].data.is_null(i))
+                            .map(|c| t.columns[c].name.clone())
+                            .collect();
+                        t.issues[i].push(format!("Unverified {rn}: can't be checked because {} is blank", missing.join("/")));
+                        unverified += 1;
                     }
                 }
                 _ => {}
@@ -586,6 +659,9 @@ pub(crate) fn check_formulas(tables: &mut [Table], ctx: &mut Ctx) {
         }
         ctx.applied(&format!("Blank {rn} computed from {formula}"), fill_r);
         ctx.applied(&format!("Blank {qn} computed from {rn}"), fill_q);
+        if unverified > 0 {
+            ctx.notes.push(format!("Table '{}': {unverified} row(s) have a {rn} that can't be checked against {formula} (an input is blank) — flagged as Unverified.", t.name));
+        }
         ctx.applied(&format!("Invalid {pn} corrected to the master price (confirmed by {rn})"), fix_p);
         ctx.applied(&format!("Invalid {qn} corrected from {rn} ÷ price"), fix_q);
         ctx.applied(&format!("Inconsistent {rn} recomputed (quantity and master price valid)"), fix_r);
@@ -656,10 +732,10 @@ pub(crate) fn flag_invalid_and_outliers(tables: &mut [Table], ctx: &mut Ctx) {
             }
             let nm = ncol(&t.columns[j].name);
             let name = t.columns[j].name.clone();
-            let is_qty = QTY.contains(&nm.as_str());
-            let is_price = PRICE.contains(&nm.as_str()) || nm.contains("price") || nm == "unitcost";
-            let is_disc = DISC.contains(&nm.as_str());
-            let is_money = REV.contains(&nm.as_str()) || nm.contains("revenue") || nm.contains("amount") || nm.contains("sales");
+            let is_qty = QTY.contains(&nm.as_str()) || role_matches("quantity", &nm);
+            let is_price = PRICE.contains(&nm.as_str()) || role_matches("unitprice", &nm) || nm == "unitcost";
+            let is_disc = DISC.contains(&nm.as_str()) || role_matches("discount", &nm);
+            let is_money = REV.contains(&nm.as_str()) || role_matches("revenue", &nm);
             if !(is_qty || is_price || is_disc || is_money) {
                 continue;
             }

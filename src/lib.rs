@@ -92,6 +92,9 @@ pub struct Options {
     pub drop_duplicates: bool,
     /// Unify label variants: case, spacing, abbreviations, plurals, "Last, First".
     pub standardize_categories: bool,
+    /// Also apply merges that add or drop a meaningful word ("Proposal Sent" → "Proposal",
+    /// "Supplies" → "Office Supplies"). Off: they are only suggested in value_mappings.csv.
+    pub apply_suggested_merges: bool,
     /// Fill blanks / fix invalid labels from master tables and related columns.
     pub repair_from_reference: bool,
     /// Check formulas, flag negatives/outliers/orphans in a DQ_Issues column.
@@ -117,6 +120,7 @@ impl Default for Options {
             dedupe_on_key: true,
             drop_duplicates: false,
             standardize_categories: true,
+            apply_suggested_merges: false,
             repair_from_reference: true,
             validate: true,
             coerce_mostly_numeric: true,
@@ -181,7 +185,10 @@ pub struct RunResult {
     pub mappings: Vec<Mapping>,
     pub relationships: Vec<String>,
     pub rejected: usize,
+    /// rows with a warning or error (DQ_Status Warning/Error)
     pub flagged_rows: usize,
+    /// rows DataPrep filled or corrected (DQ_Repairs)
+    pub repaired_rows: usize,
     pub prompt: String,
     pub files: Vec<PathBuf>,
 }
@@ -244,6 +251,8 @@ pub(crate) struct Ctx {
     pub relationships: Vec<String>,
     /// (column or *, value key, replacement) from custom_mappings.csv
     pub custom: Vec<(String, String, String)>,
+    /// rows taken out (table or sheet, source row, reason) → removed_rows.csv
+    pub removed: Vec<(String, String, String)>,
 }
 
 impl Ctx {
@@ -259,6 +268,7 @@ impl Ctx {
             reconciliation: vec![],
             relationships: vec![],
             custom: vec![],
+            removed: vec![],
         }
     }
     pub(crate) fn applied(&mut self, what: &str, n: usize) {
@@ -455,6 +465,33 @@ impl Table {
         }
         retain_vec(&mut self.origin, keep);
         retain_vec(&mut self.issues, keep);
+    }
+}
+
+/// How serious a DQ finding is. Repairs are housekeeping; warnings and errors are problems.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Severity {
+    Repair,
+    Warning,
+    Error,
+}
+
+impl Severity {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Severity::Repair => "Repaired",
+            Severity::Warning => "Warning",
+            Severity::Error => "Error",
+        }
+    }
+}
+
+/// Findings start with their type: "Filled Category: …", "Orphan CustomerID: …".
+pub(crate) fn severity(s: &str) -> Severity {
+    match s.split([' ', ':']).next().unwrap_or("") {
+        "Filled" | "Rescaled" | "Corrected" => Severity::Repair,
+        "Invalid" | "Orphan" => Severity::Error,
+        _ => Severity::Warning,
     }
 }
 
@@ -710,6 +747,112 @@ fn is_notes_sheet(s: &Sheet) -> bool {
     false
 }
 
+/// A rectangular part of a sheet as its own sheet.
+fn sub_sheet(s: &Sheet, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>, part: usize) -> Sheet {
+    let grid: Vec<Vec<Cell>> = s.grid[rows.clone()].iter().map(|r| r[cols.clone()].to_vec()).collect();
+    let merges = s
+        .merges
+        .iter()
+        .filter(|m| m.0 >= rows.start && m.2 < rows.end && m.1 >= cols.start && m.3 < cols.end)
+        .map(|m| (m.0 - rows.start, m.1 - cols.start, m.2 - rows.start, m.3 - cols.start))
+        .collect();
+    Sheet {
+        file: s.file.clone(),
+        name: if part == 0 { s.name.clone() } else { format!("{}_part{}", s.name, part + 1) },
+        grid,
+        merges,
+        row0: s.row0 + rows.start,
+        width: cols.len(),
+    }
+}
+
+fn is_number_like(c: &Cell) -> bool {
+    match c {
+        Cell::Int(_) | Cell::Float(_) | Cell::DateTime(_) => true,
+        Cell::Text(t) => parse::parse_number(t, false).is_some(),
+        _ => false,
+    }
+}
+
+/// Split a sheet that holds more than one table: blocks side by side with an
+/// empty column between them, or stacked with blank rows and a new header.
+pub(crate) fn split_sheet(s: Sheet, opts: &Options, notes: &mut Vec<String>) -> Vec<Sheet> {
+    if is_notes_sheet(&s) || s.grid.is_empty() {
+        return vec![s];
+    }
+    // side by side
+    let filled: Vec<bool> = (0..s.width).map(|j| s.grid.iter().any(|r| !r[j].is_null())).collect();
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for j in 0..=s.width {
+        match (j < s.width && filled[j], start) {
+            (true, None) => start = Some(j),
+            (false, Some(a)) => {
+                ranges.push(a..j);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let parts: Vec<Sheet> = if ranges.len() >= 2 && ranges.iter().all(|r| r.len() >= 2) {
+        notes.push(format!("Sheet '{}' holds {} tables side by side — split into separate tables.", s.name, ranges.len()));
+        ranges.into_iter().enumerate().map(|(k, r)| sub_sheet(&s, 0..s.grid.len(), r, k)).collect()
+    } else {
+        vec![s]
+    };
+    // stacked
+    let mut out = Vec::new();
+    for p in parts {
+        out.extend(split_stacked(p, opts, notes, 0));
+    }
+    out
+}
+
+fn split_stacked(s: Sheet, opts: &Options, notes: &mut Vec<String>, depth: usize) -> Vec<Sheet> {
+    let Some(h) = find_header(&s, opts) else { return vec![s] };
+    let header_nn = h.labels.iter().filter(|l| !l.is_empty()).count();
+    let n = s.grid.len();
+    let mut i = h.idx + 1;
+    let mut after_blank = false;
+    while i < n && depth < 10 {
+        let nn = s.grid[i].iter().filter(|c| !c.is_null()).count();
+        if nn == 0 {
+            after_blank = true;
+            i += 1;
+            continue;
+        }
+        if after_blank {
+            // look at the next few rows for a header followed by data of another type
+            for r in i..(i + 3).min(n.saturating_sub(1)) {
+                let row = &s.grid[r];
+                let texts: Vec<usize> = (0..s.width).filter(|&j| matches!(row[j], Cell::Text(_))).collect();
+                let nn_r = row.iter().filter(|c| !c.is_null()).count();
+                if texts.len() < 2 || texts.len() != nn_r || (nn_r as f64) < 0.5 * header_nn as f64 {
+                    continue;
+                }
+                let labels: Vec<String> = row.iter().map(|c| c.label()).collect();
+                let same = labels.iter().zip(&h.labels).filter(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b)).count();
+                if same * 2 >= texts.len() {
+                    continue; // a repeated header, not a new table
+                }
+                let next = &s.grid[r + 1];
+                if texts.iter().any(|&j| is_number_like(&next[j])) {
+                    notes.push(format!("Sheet '{}' holds another table below row {} — split into a separate table.", s.name, s.excel_row(i - 1)));
+                    let first = sub_sheet(&s, 0..i, 0..s.width, 0);
+                    let mut second = sub_sheet(&s, i..n, 0..s.width, 0);
+                    second.name = format!("{}_part{}", s.name.split("_part").next().unwrap_or(&s.name), depth + 2);
+                    let mut v = vec![first];
+                    v.extend(split_stacked(second, opts, notes, depth + 1));
+                    return v;
+                }
+            }
+        }
+        after_blank = false;
+        i += 1;
+    }
+    vec![s]
+}
+
 pub(crate) enum Kind {
     Empty,
     Notes,
@@ -841,10 +984,16 @@ fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
             repeated += 1;
             continue;
         }
+        // a total row has a total label and little else written in it (a real row
+        // such as product "Total Care Plan" has its other fields filled in)
+        let text_cells = nonnull.iter().filter(|c| matches!(c, Cell::Text(_))).count();
+        let blanks = row.len() - nonnull.len();
         if ctx.opts.drop_total_rows
             && nonnull.iter().take(3).any(|c| matches!(c, Cell::Text(t) if is_total_label(t)))
+            && (text_cells <= 2 || blanks * 2 >= row.len())
         {
             totals += 1;
+            ctx.removed.push((s.name.clone(), format!("{}!R{}", s.name, s.excel_row(i)), "total / subtotal row".into()));
             continue;
         }
         rows.push(row.clone());
@@ -894,6 +1043,26 @@ fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
     Some(RawTable { file: s.file.clone(), sheet: s.name.clone(), columns, rows, origin })
 }
 
+/// A name for stacked sheets: Jan_2025, Feb_2025, Mar_2025 → "Jan_to_Mar_2025";
+/// Attendance_Jan … Attendance_Mar → "Attendance_Jan_to_Mar".
+fn stacked_name(sheets: &[String]) -> String {
+    let toks: Vec<Vec<String>> = sheets.iter().map(|s| clean_name(s, true).split('_').map(|x| x.to_string()).collect()).collect();
+    let (first, last) = (&toks[0], &toks[toks.len() - 1]);
+    let pre = (0..first.len().min(last.len())).take_while(|&i| toks.iter().all(|t| t.get(i) == first.get(i))).count();
+    let suf = (0..first.len().min(last.len()) - pre)
+        .take_while(|&i| toks.iter().all(|t| t.len() > i && t[t.len() - 1 - i] == first[first.len() - 1 - i]))
+        .count();
+    let mid = |t: &Vec<String>| t[pre..t.len() - suf].join("_");
+    let (a, b) = (mid(first), mid(last));
+    let mut parts: Vec<String> = first[..pre].to_vec();
+    if !a.is_empty() || !b.is_empty() {
+        parts.push(if a == b { a } else { format!("{a}_to_{b}") });
+    }
+    parts.extend(first[first.len() - suf..].iter().cloned());
+    let n = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("_");
+    if n.is_empty() { format!("{}_combined", clean_name(&sheets[0], true)) } else { n }
+}
+
 fn jaccard(a: &[String], b: &[String]) -> f64 {
     let sa: HashSet<String> = a.iter().map(|x| ncol(x)).collect();
     let sb: HashSet<String> = b.iter().map(|x| ncol(x)).collect();
@@ -923,7 +1092,7 @@ fn build_tables(raws: Vec<RawTable>, ctx: &mut Ctx) -> Vec<Table> {
     for cluster in clusters {
         let sheets: Vec<String> = cluster.iter().map(|r| r.sheet.clone()).collect();
         let name = unique_name(&{
-            let n = clean_name(&cluster[0].sheet, true);
+            let n = if sheets.len() > 1 { stacked_name(&sheets) } else { clean_name(&cluster[0].sheet, true) };
             if n.is_empty() { "Sheet".to_string() } else { n }
         }, &mut taken);
         if cluster.len() == 1 {
@@ -1003,19 +1172,28 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     for (file, names) in &by_file {
         let mut wb = open(file)?;
         for name in names {
-            let sheet = load_sheet(&mut wb, file, name, opts)?;
-            match classify(&sheet, opts) {
-                Kind::Empty => ctx.notes.push(format!("Sheet '{name}' is empty — skipped.")),
-                Kind::Notes => {
-                    ctx.notes.push(format!("Sheet '{name}' looks like notes/documentation — not treated as data."));
-                    ctx.applied("Notes / README sheets kept out of the data", 1);
-                }
-                Kind::Table(h) => {
-                    if let Some(r) = build_raw(&sheet, &h, &mut ctx) {
-                        raws.push(r);
+            let whole = load_sheet(&mut wb, file, name, opts)?;
+            let mut split_notes = Vec::new();
+            let parts = split_sheet(whole, opts, &mut split_notes);
+            if parts.len() > 1 {
+                ctx.applied("Sheets holding several tables split apart", parts.len());
+            }
+            ctx.notes.extend(split_notes);
+            for sheet in parts {
+                let name = sheet.name.clone();
+                match classify(&sheet, opts) {
+                    Kind::Empty => ctx.notes.push(format!("Sheet '{name}' is empty — skipped.")),
+                    Kind::Notes => {
+                        ctx.notes.push(format!("Sheet '{name}' looks like notes/documentation — not treated as data."));
+                        ctx.applied("Notes / README sheets kept out of the data", 1);
                     }
+                    Kind::Table(h) => {
+                        if let Some(r) = build_raw(&sheet, &h, &mut ctx) {
+                            raws.push(r);
+                        }
+                    }
+                    Kind::Report(h, p) => reports.push(pivot::unpivot(&sheet, &h, &p, &mut ctx)),
                 }
-                Kind::Report(h, p) => reports.push(pivot::unpivot(&sheet, &h, &p, &mut ctx)),
             }
         }
     }
@@ -1027,12 +1205,13 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     // a single data table keeps the familiar name
     let data_tables = tables.iter().filter(|t| t.role != Role::Report).count();
     if data_tables == 1 {
-        if let Some(t) = tables.iter_mut().find(|t| t.role != Role::Report) {
+        if let Some(t) = tables.iter_mut().find(|t| t.role != Role::Report && t.sheets.len() == 1) {
             t.name = "cleaned_data".into();
         }
     }
 
-    // 2. standardize labels across tables
+    // 2. standardize labels across tables (roles first, so master spellings win)
+    quality::detect_keys_and_roles(&mut tables, &mut ctx);
     aliases::standardize(&mut tables, &mut ctx);
     // 3. keys, roles, duplicates, repairs, validation
     quality::detect_keys_and_roles(&mut tables, &mut ctx);
@@ -1051,7 +1230,8 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     quality::final_checks(&tables, &mut ctx);
 
     // 4. write
-    let flagged_rows: usize = tables.iter().map(|t| t.issues.iter().filter(|i| !i.is_empty()).count()).sum();
+    let flagged_rows: usize = tables.iter().map(|t| t.issues.iter().filter(|i| i.iter().any(|s| severity(s) != Severity::Repair)).count()).sum();
+    let repaired_rows: usize = tables.iter().map(|t| t.issues.iter().filter(|i| i.iter().any(|s| severity(s) == Severity::Repair)).count()).sum();
     let mut files = Vec::new();
     let mut summaries = Vec::new();
     for t in &tables {
@@ -1071,13 +1251,23 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
         write::mappings(&ctx.mappings, &p)?;
         files.push(p);
     }
+    if tables.iter().any(|t| t.issues.iter().any(|i| !i.is_empty())) {
+        let p = out_dir.join("dq_log.csv");
+        write::dq_log(&tables, &p)?;
+        files.push(p);
+    }
+    if !ctx.removed.is_empty() {
+        let p = out_dir.join("removed_rows.csv");
+        write::removed(&ctx.removed, &p)?;
+        files.push(p);
+    }
     if !ctx.rejected.is_empty() {
         let p = out_dir.join("rejected_values.csv");
         write::rejected(&ctx.rejected, &p)?;
         files.push(p);
     }
 
-    let prompt = report::build_prompt(&summaries, &ctx, pctx, flagged_rows);
+    let prompt = report::build_prompt(&summaries, &ctx, pctx, flagged_rows, repaired_rows);
     let mut res = RunResult {
         out_dir: out_dir.to_path_buf(),
         tables: summaries,
@@ -1088,6 +1278,7 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
         relationships: ctx.relationships.clone(),
         rejected: ctx.rejected.len(),
         flagged_rows,
+        repaired_rows,
         prompt,
         files,
     };
@@ -1109,6 +1300,15 @@ mod tests {
         assert_eq!(clean_name(" Amount ($) ", true), "Amount");
         assert_eq!(clean_name("Transaction Date", true), "Transaction_Date");
         assert_eq!(clean_name("Growth %", true), "Growth_Pct");
+    }
+
+    #[test]
+    fn stacked_names() {
+        let s = |v: &[&str]| stacked_name(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(s(&["Jan_2025", "Feb_2025", "Mar_2025"]), "Jan_to_Mar_2025");
+        assert_eq!(s(&["Attendance_Jan", "Attendance_Feb", "Attendance_Mar"]), "Attendance_Jan_to_Mar");
+        assert_eq!(s(&["Q1_2025", "Q2_2025"]), "Q1_to_Q2_2025");
+        assert_eq!(s(&["North", "South"]), "North_to_South");
     }
 
     #[test]

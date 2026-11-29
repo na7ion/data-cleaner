@@ -154,7 +154,6 @@ fn is_subsequence(short: &str, long: &str) -> bool {
 const SUFFIX_WORDS: &[&str] = &[
     "dept", "department", "division", "team", "unit", "group", "section", "office", "inc", "corp",
     "corporation", "co", "company", "ltd", "llc", "plc", "express", "logistics", "services", "service",
-    "sent", "stage", "status", "category", "type",
 ];
 /// Extra words that DO change the meaning: never merge across them.
 const QUALIFIERS: &[&str] = &[
@@ -234,8 +233,31 @@ fn swapped_name_key(orig: &str) -> Option<String> {
     Some(norm_key(&format!("{first} {last}")))
 }
 
-/// Resolve one family of values. Returns original -> (new value or blank, rule).
-fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na: bool) -> HashMap<String, (Option<String>, String)> {
+pub(crate) struct FamilyOpts<'a> {
+    pub standardize: bool,
+    pub blank_na: bool,
+    /// the column is a region/territory column ("NA" = North America is safe there)
+    pub region_col: bool,
+    /// also apply merges that add or drop a meaningful word ("Proposal Sent" → "Proposal")
+    pub apply_suggested: bool,
+    /// spellings used in master/dimension tables: they win
+    pub master: &'a std::collections::HashSet<String>,
+}
+
+pub(crate) struct Resolved {
+    /// original -> (new value or blank, rule) — applied
+    pub applied: HashMap<String, (Option<String>, String)>,
+    /// (value, would become, rule) — suggested, not applied
+    pub suggested: Vec<(String, String, String)>,
+}
+
+/// Rules that change meaning in some data sets: suggested unless confirmed.
+fn rule_is_semantic(r: &str) -> bool {
+    matches!(r, "shorter form" | "longer form")
+}
+
+/// Resolve one family of values.
+fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved {
     // groups by key
     let mut keys: Vec<String> = Vec::new();
     let mut key_idx: HashMap<String, usize> = HashMap::new();
@@ -252,11 +274,14 @@ fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na:
     let g = keys.len();
     let gcount: Vec<usize> = members.iter().map(|m| m.iter().map(|x| x.1).sum()).collect();
     let total: usize = gcount.iter().sum();
-    let mut uf = Uf((0..g).collect());
+    let has_master: Vec<bool> = members.iter().map(|m| m.iter().any(|(o, _)| fo.master.contains(*o))).collect();
+    // `full` holds every merge; `safe` only those applied without confirmation
+    let mut full = Uf((0..g).collect());
+    let mut safe = Uf((0..g).collect());
     let mut rule: Vec<Option<&'static str>> = vec![None; g];
     let mut preferred: Vec<bool> = vec![false; g]; // canonical side of a known alias
 
-    if standardize {
+    if fo.standardize {
         // known aliases (only if the canonical value exists in this family)
         for (i, k) in keys.iter().enumerate() {
             let ck = compact(k);
@@ -265,8 +290,12 @@ fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na:
                 .filter(|(v, _)| compact(v) == ck)
                 .find_map(|(_, canon)| key_idx.get(&compact(canon)).copied().filter(|&ci| ci != i));
             if let Some(ci) = hit {
-                uf.union(i, ci);
-                rule[i] = Some("known alias");
+                full.union(i, ci);
+                // "NA" can also mean "not available": only automatic in region columns
+                if ck != "na" || fo.region_col {
+                    safe.union(i, ci);
+                }
+                rule[i] = Some(if ck == "na" { "known alias (NA = North America)" } else { "known alias" });
                 preferred[ci] = true;
             }
         }
@@ -276,7 +305,8 @@ fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na:
                 if let Some(sk) = swapped_name_key(orig) {
                     if let Some(&ci) = key_idx.get(&compact(&sk)) {
                         if ci != i {
-                            uf.union(i, ci);
+                            full.union(i, ci);
+                            safe.union(i, ci);
                             rule[i] = Some("name order (Last, First)");
                             preferred[ci] = true;
                         }
@@ -287,7 +317,6 @@ fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na:
         // fuzzy: category-like columns only
         let categorical = g <= 100 && (g as f64) <= 0.3 * total as f64;
         if categorical {
-            // a rare variant maps to a value at least 5× more common
             let mut order: Vec<usize> = (0..g).collect();
             order.sort_by_key(|&i| gcount[i]);
             for i in order {
@@ -298,58 +327,81 @@ fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na:
                 let hits: Vec<(usize, &'static str)> = (0..g)
                     .filter(|&t| t != i && gcount[i] * 2 <= gcount[t] && rule[t].is_none())
                     .filter_map(|t| fuzzy_rule(&keys[i], &keys[t]).map(|r| (t, r)))
-                    .filter(|(t, r)| matches!(*r, "singular / plural" | "shorter form (suffix words)" | "longer form (suffix words)") || gcount[i] * 5 <= gcount[*t])
+                    .filter(|(t, r)| matches!(*r, "singular / plural" | "shorter form (suffix words)" | "longer form (suffix words)" | "shorter form" | "longer form") || gcount[i] * 5 <= gcount[*t])
                     .collect();
-                let targets: std::collections::HashSet<usize> = hits.iter().map(|(t, _)| uf.find(*t)).collect();
+                let targets: std::collections::HashSet<usize> = hits.iter().map(|(t, _)| full.find(*t)).collect();
                 if targets.len() == 1 {
-                    uf.union(i, hits[0].0);
+                    full.union(i, hits[0].0);
+                    if !rule_is_semantic(hits[0].1) {
+                        safe.union(i, hits[0].0);
+                    }
                     rule[i] = Some(hits[0].1);
                 }
             }
         }
     }
 
-    // canonical display per set
-    let mut best: HashMap<usize, usize> = HashMap::new();
-    for i in 0..g {
-        let r = uf.find(i);
-        let e = best.entry(r).or_insert(i);
-        let better = (preferred[i], gcount[i]) > (preferred[*e], gcount[*e]);
-        if better {
-            *e = i;
+    // canonical display per set: the master's spelling first, then alias targets, then the most common
+    let pick = |uf: &mut Uf| -> HashMap<usize, usize> {
+        let mut best: HashMap<usize, usize> = HashMap::new();
+        for i in 0..g {
+            let r = uf.find(i);
+            let e = best.entry(r).or_insert(i);
+            if (has_master[i], preferred[i], gcount[i]) > (has_master[*e], preferred[*e], gcount[*e]) {
+                *e = i;
+            }
         }
-    }
+        best
+    };
     let display = |gi: usize| -> &str {
         let mut m = members[gi].clone();
-        m.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        m.sort_by(|a, b| (fo.master.contains(b.0), b.1).cmp(&(fo.master.contains(a.0), a.1)).then(a.0.cmp(b.0)));
         m[0].0
     };
+    let best_full = pick(&mut full);
+    let best_safe = pick(&mut safe);
+    let (applied_uf, best_applied) = if fo.apply_suggested { (&mut full, &best_full) } else { (&mut safe, &best_safe) };
 
-    let mut sizes: HashMap<usize, usize> = HashMap::new();
+    let mut full_sizes: HashMap<usize, usize> = HashMap::new();
+    let mut full_root = Vec::with_capacity(g);
+    let mut applied_root = Vec::with_capacity(g);
     for i in 0..g {
-        *sizes.entry(uf.find(i)).or_default() += 1;
+        applied_root.push(applied_uf.find(i));
     }
-    let mut out = HashMap::new();
     for i in 0..g {
-        let root = uf.find(i);
-        let canon = best[&root];
-        let set_size = sizes[&root];
+        let r = full.find(i);
+        full_root.push(r);
+        *full_sizes.entry(r).or_default() += 1;
+    }
+    let mut applied = HashMap::new();
+    let mut suggested = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..g {
+        let canon = best_applied[&applied_root[i]];
         for (orig, _) in &members[i] {
-            if blank_na && compact(&keys[i]) == "na" && set_size == 1 {
-                out.insert(orig.to_string(), (None, "placeholder NA → blank".to_string()));
+            if fo.blank_na && compact(&keys[i]) == "na" && full_sizes[&full_root[i]] == 1 {
+                applied.insert(orig.to_string(), (None, "placeholder NA → blank".to_string()));
                 continue;
             }
-            if !standardize {
+            if !fo.standardize {
                 continue;
             }
             let target = display(canon);
             if *orig != target {
                 let r = if i == canon { "case / spacing / punctuation" } else { rule[i].unwrap_or("case / spacing / punctuation") };
-                out.insert(orig.to_string(), (Some(target.to_string()), r.to_string()));
+                applied.insert(orig.to_string(), (Some(target.to_string()), r.to_string()));
+            }
+        }
+        if !fo.apply_suggested && fo.standardize {
+            let now = display(canon).to_string();
+            let would = display(best_full[&full_root[i]]).to_string();
+            if now != would && seen.insert(now.clone()) {
+                let r = rule[i].or_else(|| rule[canon]).unwrap_or("shorter / longer form");
+                suggested.push((now, would, r.to_string()));
             }
         }
     }
-    out
+    Resolved { applied, suggested }
 }
 
 fn excluded(name: &str) -> bool {
@@ -468,17 +520,53 @@ pub(crate) fn standardize(tables: &mut [Table], ctx: &mut Ctx) {
             }
         }
     }
-    for (_, members) in families {
+    for (fname, members) in families {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut master = std::collections::HashSet::new();
         for &(ti, ci) in &members {
             if let crate::ColumnData::Text(v) = &tables[ti].columns[ci].data {
                 for s in v.iter().flatten() {
                     *counts.entry(s.clone()).or_default() += 1;
+                    if tables[ti].role == crate::Role::Dimension {
+                        master.insert(s.clone());
+                    }
                 }
             }
         }
-        let before = counts.keys().map(|k| norm_key(k)).collect::<std::collections::HashSet<_>>().len();
-        let map = resolve_family(&counts, ctx.opts.standardize_categories, ctx.opts.blank_placeholders);
+        let fo = FamilyOpts {
+            standardize: ctx.opts.standardize_categories,
+            blank_na: ctx.opts.blank_placeholders,
+            region_col: ["region", "continent", "territory", "geo", "zone"].iter().any(|w| fname.contains(w)),
+            apply_suggested: ctx.opts.apply_suggested_merges,
+            master: &master,
+        };
+        let res = resolve_family(&counts, &fo);
+        let map = res.applied;
+        if !res.suggested.is_empty() {
+            let (ti0, ci0) = members[0];
+            let cname0 = tables[ti0].columns[ci0].name.clone();
+            for (from, to, rule) in &res.suggested {
+                let rows: usize = members
+                    .iter()
+                    .map(|&(ti, ci)| (0..tables[ti].rows()).filter(|&i| {
+                        let v = tables[ti].columns[ci].data.text_at(i);
+                        v == Some(from.as_str()) || v.map(|v| map.get(v).and_then(|m| m.0.as_deref()) == Some(from.as_str())).unwrap_or(false)
+                    }).count())
+                    .sum();
+                ctx.mappings.push(Mapping {
+                    table: tables[ti0].name.clone(),
+                    column: cname0.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                    rows,
+                    rule: format!("SUGGESTED, not applied ({rule}) — confirm by adding it to custom_mappings.csv"),
+                });
+            }
+            ctx.notes.push(format!(
+                "Column '{cname0}': {} merge(s) that add or drop a word were only suggested, not applied (e.g. '{}' → '{}'). See value_mappings.csv.",
+                res.suggested.len(), res.suggested[0].0, res.suggested[0].1
+            ));
+        }
         if map.is_empty() {
             continue;
         }
@@ -521,7 +609,6 @@ pub(crate) fn standardize(tables: &mut [Table], ctx: &mut Ctx) {
                     after.len()
                 ));
             }
-            let _ = before;
             ctx.applied("Inconsistent labels standardized (case, spelling, abbreviations, name order)", changed_total);
         }
     }
@@ -531,9 +618,36 @@ pub(crate) fn standardize(tables: &mut [Table], ctx: &mut Ctx) {
 mod tests {
     use super::*;
 
+    /// Resolve with every merge applied (as if confirmed), region semantics on.
     fn resolve(vals: &[(&str, usize)]) -> HashMap<String, Option<String>> {
+        resolve_with(vals, true, true, &[])
+    }
+
+    fn resolve_with(vals: &[(&str, usize)], apply_suggested: bool, region_col: bool, master: &[&str]) -> HashMap<String, Option<String>> {
         let counts: BTreeMap<String, usize> = vals.iter().map(|(s, n)| (s.to_string(), *n)).collect();
-        resolve_family(&counts, true, true).into_iter().map(|(k, (v, _))| (k, v)).collect()
+        let master: std::collections::HashSet<String> = master.iter().map(|s| s.to_string()).collect();
+        let fo = FamilyOpts { standardize: true, blank_na: true, region_col, apply_suggested, master: &master };
+        resolve_family(&counts, &fo).applied.into_iter().map(|(k, (v, _))| (k, v)).collect()
+    }
+
+    #[test]
+    fn semantic_merges_are_only_suggested_by_default() {
+        let vals = [("Proposal", 71), ("Proposal Sent", 17), ("Meals", 90), ("Meals & Entertainment", 8), ("proposal", 3)];
+        let m = resolve_with(&vals, false, false, &[]);
+        assert!(m.get("Proposal Sent").is_none());
+        assert!(m.get("Meals & Entertainment").is_none());
+        assert_eq!(m.get("proposal"), Some(&Some("Proposal".into())), "case fixes still apply");
+        let m = resolve_with(&[("North America", 50), ("NA", 5)], false, false, &[]);
+        assert!(m.get("NA").is_none(), "NA outside a region column is not merged or blanked");
+        let m = resolve_with(&[("North America", 50), ("NA", 5)], false, true, &[]);
+        assert_eq!(m.get("NA"), Some(&Some("North America".into())));
+    }
+
+    #[test]
+    fn master_spelling_wins() {
+        let m = resolve_with(&[("United Arab Emirates", 300), ("UAE", 21)], false, false, &["UAE"]);
+        assert_eq!(m.get("United Arab Emirates"), Some(&Some("UAE".into())));
+        assert!(m.get("UAE").is_none());
     }
 
     #[test]

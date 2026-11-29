@@ -345,6 +345,7 @@ fn sales_register(ctx: &Ctx, rng: &mut Rng) -> Res {
     let mut total = 0.0;
     let mut pivot: BTreeMap<Vec<String>, BTreeMap<usize, f64>> = BTreeMap::new();
     let mut first_rows: Vec<Vec<V>> = Vec::new();
+    let mut truth_reg: Vec<Vec<String>> = Vec::new();
     for (mi, mname) in ["Jan", "Feb", "Mar"].iter().enumerate() {
         let ws = wb.add_worksheet();
         ws.set_name(&format!("{mname}_2025"))?;
@@ -383,6 +384,7 @@ fn sales_register(ctx: &Ctx, rng: &mut Rng) -> Res {
                 money_v(rng, net, Money::Us, 0.15),
                 person_v(rng, *rng_pick_static(&reps, k * 7 + mi), 0.1),
             ];
+            truth_reg.push(vec![format!("INV-{}{:04}", mi + 1, k), region.to_string(), p.2.to_string(), rng_pick_static(&reps, k * 7 + mi).to_string(), format!("{qty}"), format!("{net:.2}")]);
             if k < 3 && mi == 0 {
                 first_rows.push(vals.clone());
             }
@@ -413,6 +415,7 @@ fn sales_register(ctx: &Ctx, rng: &mut Rng) -> Res {
     }
     let periods: Vec<String> = ["Jan-2025", "Feb-2025", "Mar-2025"].iter().map(|x| x.to_string()).collect();
     pivot_sheet(&mut wb, "Summary", "Net Sales by Region - Q1 2025", &["Region"], &periods, &pivot, false, rng, df)?;
+    save_rows(ctx, "sales_register_q1_2025", &["Invoice_No", "Region", "Category", "Sales_Person", "Qty", "Net_Amount"], &truth_reg)?;
     let mut t = Truth(vec![]);
     t.add(format!("One fact table (Jan+Feb+Mar stacked): {truth_rows} rows (3 duplicated invoices removed)"));
     t.add("Products is a dimension (Product_Code key); Summary is a report and reconciles at 100%");
@@ -429,6 +432,19 @@ fn sales_register(ctx: &Ctx, rng: &mut Rng) -> Res {
         "Sales person as 'Last, First', lower case, double spaces",
         "3 January invoices pasted again at the end of March",
     ])
+}
+
+fn save_rows(ctx: &Ctx, name: &str, header: &[&str], rows: &[Vec<String>]) -> Res {
+    let tdir = ctx.root.join("truth");
+    std::fs::create_dir_all(&tdir)?;
+    let esc = |s: &String| if s.contains([',', '"']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.clone() };
+    let mut out = header.join(",") + "\n";
+    for r in rows {
+        out.push_str(&r.iter().map(esc).collect::<Vec<_>>().join(","));
+        out.push('\n');
+    }
+    std::fs::write(tdir.join(format!("{name}_rows.csv")), out)?;
+    Ok(())
 }
 
 fn rng_pick_static<T>(v: &[T], k: usize) -> &T {
@@ -476,6 +492,7 @@ fn sales_pipeline(ctx: &Ctx, rng: &mut Rng) -> Res {
     ws.set_name("Opportunities")?;
     header(ws, 0, &["Opp ID", "Account ID", "Opportunity", "Stage", "Amount (PHP)", "Probability", "Created", "Expected Close", "Owner", "Lead Source"])?;
     let mut won = 0.0;
+    let mut truth_pipe: Vec<Vec<String>> = Vec::new();
     let mut orphans = 0;
     for k in 0..500u32 {
         let a = rng.pick(&accounts).clone();
@@ -498,9 +515,10 @@ fn sales_pipeline(ctx: &Ctx, rng: &mut Rng) -> Res {
             V::D(created),
             date_v(rng, close, &["%d/%m/%Y"], 0.6),
             person_v(rng, a.3, 0.1),
-            s(labelp(rng, &sources, &["web", "Tradeshow", "referal"], 0.15)),
+            { let src = *rng.pick(&sources); truth_pipe.push(vec![format!("OPP-{:05}", 20000 + k), st.to_string(), src.to_string(), a.3.to_string(), format!("{amt:.2}")]); s(label(rng, src, match src { "Website" => &["web"][..], "Trade Show" => &["Tradeshow"][..], "Referral" => &["referal"][..], _ => &[][..] }, 0.15)) },
         ], df)?;
     }
+    save_rows(ctx, "sales_pipeline_crm", &["Opp_ID", "Stage", "Lead_Source", "Owner", "Amount_PHP"], &truth_pipe)?;
     let mut t = Truth(vec![]);
     t.add("Opportunities is the fact (500 rows, key Opp_ID); Accounts a dimension (Account_ID); README skipped");
     t.add("Stage: 6 values; Lead_Source: 5 values; Owner: 4 values");
@@ -609,6 +627,7 @@ fn hr_master(ctx: &Ctx, rng: &mut Rng) -> Res {
     header(ws, 2, &["Emp ID", "Full Name", "Department", "Job Title", "Hire Date", "Birth Date", "Monthly Salary", "Status", "Email", "Mobile No.", "Manager ID"])?;
     let mut active = 0;
     let mut payroll = 0.0;
+    let mut truth_emp: Vec<Vec<String>> = Vec::new();
     for k in 0..320u32 {
         let name = person(rng);
         let d = *rng.pick(&depts);
@@ -621,6 +640,7 @@ fn hr_master(ctx: &Ctx, rng: &mut Rng) -> Res {
         let hire = date(2012, 1, 1) + Duration::days(rng.int(0, 4900));
         let birth = date(1965, 1, 1) + Duration::days(rng.int(0, 13000));
         let id = format!("E{:04}", k + 1);
+        truth_emp.push(vec![id.clone(), d.to_string(), st.to_string(), format!("{sal}")]);
         row(ws, k + 3, &[
             s(if rng.chance(0.05) { id.to_lowercase() } else { id }),
             person_v(rng, &name, 0.08),
@@ -657,6 +677,7 @@ fn hr_master(ctx: &Ctx, rng: &mut Rng) -> Res {
             }
         }
     }
+    save_rows(ctx, "hr_employee_master", &["Emp_ID", "Department", "Status", "Monthly_Salary"], &truth_emp)?;
     let mut t = Truth(vec![]);
     t.add("Employees: 320 rows, key Emp_ID (5% lower-case IDs unified)");
     t.add(format!("Department: 5 values (HR/H.R. → Human Resources, IT/I.T. → Information Technology, Fin., Ops…); Status: 4 values; {active} Active"));
@@ -897,6 +918,7 @@ fn fin_ap(ctx: &Ctx, rng: &mut Rng) -> Res {
     ws.set_name("Invoices")?;
     header(ws, 0, &["Invoice No", "Vendor ID", "Vendor Name", "Invoice Date", "Due Date", "Amount", "Status", "Paid Date", "Approved By"])?;
     let mut by_cur: BTreeMap<&str, f64> = BTreeMap::new();
+    let mut truth_ap: Vec<Vec<String>> = Vec::new();
     for k in 0..350u32 {
         let v = rng.pick(&vendors);
         let amt = match v.4 { "PHP" => rng.money(5000.0, 900000.0), _ => rng.money(200.0, 40000.0) };
@@ -904,6 +926,7 @@ fn fin_ap(ctx: &Ctx, rng: &mut Rng) -> Res {
         let inv = date(2025, 1, 1) + Duration::days(rng.int(0, 170));
         let due = inv + Duration::days(v.3[4..].parse::<i64>().unwrap());
         let st = *rng.pick(&["Paid", "Paid", "Unpaid", "Overdue", "Partially Paid"]);
+        truth_ap.push(vec![format!("AP-{:06}", 500000 + k), st.to_string(), v.4.to_string(), format!("{amt:.2}")]);
         let amt_txt = match v.4 {
             "PHP" => if rng.chance(0.5) { format!("PHP {}", thousands(amt, ',', '.')) } else { format!("₱{}", thousands(amt, ',', '.')) },
             "USD" => format!("USD {}", thousands(amt, ',', '.')),
@@ -927,6 +950,7 @@ fn fin_ap(ctx: &Ctx, rng: &mut Rng) -> Res {
             personp(rng, &["Liza Flores", "Ramon Torres"], 0.1),
         ], df)?;
     }
+    save_rows(ctx, "fin_accounts_payable_h1", &["Invoice_No", "Status", "Currency", "Amount"], &truth_ap)?;
     let mut t = Truth(vec![]);
     t.add("Invoices: 350 rows, key Invoice_No; Vendors dimension (Vendor_ID)");
     t.add(format!("Amount is in THREE currencies in one column — totals per currency: {:?}", by_cur.iter().map(|(c, v)| format!("{c} {v:.2}")).collect::<Vec<_>>()));
@@ -956,6 +980,7 @@ fn fin_expenses(ctx: &Ctx, rng: &mut Rng) -> Res {
         ("Office Supplies", &["Supplies", "Office Supply"][..]),
         ("Communication", &["Comms", "Phone/Internet"][..]),
     ]);
+    let mut truth_exp: Vec<Vec<String>> = Vec::new();
     let mut total = 0.0;
     let mut n = 0;
     for (qi, q) in ["Q1_2025", "Q2_2025"].iter().enumerate() {
@@ -969,6 +994,8 @@ fn fin_expenses(ctx: &Ctx, rng: &mut Rng) -> Res {
             let amt = rng.money(150.0, 25000.0);
             total += amt;
             n += 1;
+            let receipt_raw = *rng.pick(&["Y", "N", "Yes", "No", "yes", "TRUE"]);
+            let receipt_truth = if matches!(receipt_raw, "N" | "No") { "FALSE" } else { "TRUE" };
             let amt_v = match rng.int(0, 3) {
                 0 => s(format!("{:.2}", amt).replace('.', ",")),
                 1 => s(thousands(amt, ',', '.')),
@@ -981,12 +1008,13 @@ fn fin_expenses(ctx: &Ctx, rng: &mut Rng) -> Res {
                 date_v(rng, d, &["%d/%m/%Y", "%Y-%m-%d"], 0.4),
                 s(label(rng, c, cat_alts[c], 0.25)),
                 amt_v,
-                s(*rng.pick(&["Y", "N", "Yes", "No", "yes", "TRUE"])),
+                s(receipt_raw),
                 s(person(rng)),
-                s(labelp(rng, &["Approved", "Pending", "Rejected", "Reimbursed"], &["Appr.", "For Approval"], 0.15)),
+                { let st = *rng.pick(&["Approved", "Pending", "Rejected", "Reimbursed"]); truth_exp.push(vec![format!("EC-{}{:04}", qi + 1, k), c.to_string(), st.to_string(), format!("{amt:.2}"), receipt_truth.to_string()]); s(label(rng, st, match st { "Approved" => &["Appr."][..], "Pending" => &["For Approval"][..], _ => &[][..] }, 0.15)) },
             ], df)?;
         }
     }
+    save_rows(ctx, "fin_expense_claims_h1", &["Claim_ID", "Category", "Status", "Amount", "Receipt"], &truth_exp)?;
     let mut t = Truth(vec![]);
     t.add(format!("One stacked table of {n} claims; Amount total {total:.2}"));
     t.add("Amount mixes '1234,50' (decimal comma) and '1,234.50' in the same column — both numeric");
@@ -1102,6 +1130,7 @@ fn it_tickets(ctx: &Ctx, rng: &mut Rng) -> Res {
     let ws = wb.add_worksheet();
     ws.set_name("Tickets")?;
     header(ws, 0, &["Ticket #", "Opened", "Closed", "Requester", "Requester Email", "Category", "Priority", "Status", "Assigned To", "Resolution Time", "SLA Met", "Asset Tag"])?;
+    let mut truth_it: Vec<Vec<String>> = Vec::new();
     let mut open = 0;
     for k in 0..600u32 {
         let opened = date(2025, 1, 1) + Duration::days(rng.int(0, 150));
@@ -1129,15 +1158,16 @@ fn it_tickets(ctx: &Ctx, rng: &mut Rng) -> Res {
             if is_open { V::E } else { s(format!("{} {:02}:{:02}", closed.format("%Y-%m-%d"), (oh + mins / 60) % 24, om)) },
             s(&name),
             s(format!("{}@acme.ph", name.to_lowercase().replace(' ', "."))),
-            s(labelp(rng, &cats, &["H/W", "S/W", "N/W", "Access", "E-mail"], 0.2)),
+            { let cat = *rng.pick(&cats); truth_it.push(vec![format!("INC{:07}", 100000 + k), p.0.to_string(), cat.to_string(), st.to_string(), if is_open { String::new() } else { format!("{:.4}", mins as f64 / 60.0) }]); s(label(rng, cat, match cat { "Hardware" => &["H/W"][..], "Software" => &["S/W"][..], "Network" => &["N/W"][..], "Access Request" => &["Access"][..], _ => &["E-mail"][..] }, 0.2)) },
             s(if opened.month() < 3 { p.1.to_string() } else { p.0.to_string() }),
-            s(label(rng, st, &["WIP", "closed", "Resolved "], 0.15)),
+            s(label(rng, st, match st { "In Progress" => &["WIP"][..], "Closed" => &["closed"][..], "Resolved" => &["Resolved "][..], _ => &[][..] }, 0.15)),
             if is_open && rng.chance(0.3) { V::E } else { personp(rng, &techs, 0.15) },
             res_v,
             if is_open { V::E } else { s(*rng.pick(&["Y", "N", "Yes", "TRUE", "FALSE"])) },
             s(&a.0),
         ], df)?;
     }
+    save_rows(ctx, "it_helpdesk_tickets_h1", &["Ticket_No", "Priority", "Category", "Status", "Resolution_Time_hours"], &truth_it)?;
     let mut t = Truth(vec![]);
     t.add("Tickets: 600 rows (key Ticket_No); Assets dimension (Asset_Tag); README skipped");
     t.add("Opened/Closed as date-times");
@@ -1192,6 +1222,7 @@ fn logistics(ctx: &Ctx, rng: &mut Rng) -> Res {
     header(ws, 0, &["Shipment ID", "Ship Date", "Delivered", "Origin", "Destination", "Carrier", "Weight", "Freight Cost", "Status", "Transit Days"])?;
     let mut pivot: BTreeMap<Vec<String>, BTreeMap<usize, f64>> = BTreeMap::new();
     let mut weight_total = 0.0;
+    let mut truth_log: Vec<Vec<String>> = Vec::new();
     for k in 0..700u32 {
         let sd = date(2025, 1, 1) + Duration::days(rng.int(0, 178));
         let c = rng.pick(&carriers);
@@ -1203,6 +1234,7 @@ fn logistics(ctx: &Ctx, rng: &mut Rng) -> Res {
         let days = rng.int(1, 12);
         let delivered = matches!(st, "Delivered" | "Returned");
         let dest = *rng.pick(&dests);
+        truth_log.push(vec![format!("SHP-{:06}", 300000 + k), c.1.to_string(), dest.to_string(), st.to_string(), format!("{w}")]);
         let w_v = match rng.int(0, 4) {
             0 => s(format!("{w} kg")),
             1 => s(format!("{} kg", w).replace('.', ",")),
@@ -1218,12 +1250,13 @@ fn logistics(ctx: &Ctx, rng: &mut Rng) -> Res {
             s(label(rng, c.1, car_alts[c.1], 0.3)),
             w_v,
             money_v(rng, cost, Money::Us, 0.3),
-            s(label(rng, st, &["delivered", "In-Transit", "DELAYED"], 0.15)),
+            s(label(rng, st, match st { "Delivered" => &["delivered"][..], "In Transit" => &["In-Transit"][..], "Delayed" => &["DELAYED"][..], _ => &[][..] }, 0.15)),
             if delivered { s(format!("{days} days")) } else { V::E },
         ], df)?;
     }
     let periods: Vec<String> = (0..6).map(|m| format!("{}-2025", MONTHS[m])).collect();
     pivot_sheet(&mut wb, "Cost_by_Carrier", "Freight Cost by Carrier and Month (USD)", &["Carrier"], &periods, &pivot, false, rng, df)?;
+    save_rows(ctx, "logistics_shipments_h1", &["Shipment_ID", "Carrier", "Destination", "Status", "Weight_kg"], &truth_log)?;
     let mut t = Truth(vec![]);
     t.add("Shipments: 700 rows (key Shipment_ID); Carriers dimension; Cost_by_Carrier report reconciles by Carrier per month");
     t.add(format!("Weight numeric in kg ('12.5 kg', '12,5 kg', '12.5kg'); total {weight_total:.2}"));

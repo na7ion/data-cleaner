@@ -67,6 +67,8 @@ fn normalize_separators(t: &str, dc_locale: bool) -> Option<(String, bool)> {
         }
     } else if has_dot && t.matches('.').count() > 1 {
         groups_ok(t, '.').then(|| (t.replace('.', ""), false))
+    } else if has_dot && dc_locale && t.split('.').nth(1).map(|f| f.len() == 3).unwrap_or(false) {
+        Some((t.replace('.', ""), false)) // "1.234" in a decimal-comma column = 1234
     } else {
         Some((t.to_string(), false))
     }
@@ -147,6 +149,25 @@ pub(crate) fn parse_number(s: &str, dc_locale: bool) -> Option<Num> {
         v /= 100.0;
     }
     v.is_finite().then_some(Num { value: v, percent, decimal_comma, currency })
+}
+
+/// "1,234" or "1.234": one separator followed by exactly three digits — means
+/// 1234 or 1.234 depending on the country.
+pub(crate) fn is_ambiguous_number(s: &str) -> bool {
+    let t: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',').collect();
+    let seps: Vec<(usize, char)> = t.char_indices().filter(|(_, c)| *c == '.' || *c == ',').collect();
+    seps.len() == 1 && t.len() - seps[0].0 - 1 == 3 && seps[0].0 <= 3 && seps[0].0 > 0
+}
+
+/// Does the column prove which separator is the decimal one? (any "12.5",
+/// "12,5", "1,234.56" or "1.234,56")
+pub(crate) fn column_has_number_evidence(texts: &[&str]) -> bool {
+    texts.iter().any(|s| {
+        let t: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',').collect();
+        let both = t.contains('.') && t.contains(',');
+        let single_non3 = ['.', ','].iter().any(|&c| t.matches(c).count() == 1 && t.split(c).nth(1).map(|f| !f.is_empty() && f.len() != 3).unwrap_or(false));
+        both || single_non3
+    })
 }
 
 /// Does this column write decimals with a comma? (any "12,5" / "1.234,56"

@@ -256,6 +256,10 @@ impl eframe::App for App {
                                     .on_hover_text("Every change is listed in value_mappings.csv.");
                                 ui.checkbox(&mut self.opts.dedupe_on_key, "Remove rows with a duplicate ID (e.g. OrderID)");
                                 ui.end_row();
+                                ui.checkbox(&mut self.opts.apply_suggested_merges, "Also apply suggested merges (Proposal Sent → Proposal)")
+                                    .on_hover_text("Off: merges that add or drop a word are only listed as SUGGESTED in value_mappings.csv. Turn on once you have checked them.");
+                                ui.label("");
+                                ui.end_row();
                                 ui.checkbox(&mut self.opts.repair_from_reference, "Fill blanks from master sheets (ProductID → Category)")
                                     .on_hover_text("Uses sheets like Products / Customers and columns like Country → Region. Every fill is noted in the DQ_Issues column.");
                                 ui.checkbox(&mut self.opts.validate, "Check formulas & flag bad values (DQ_Issues column)");
@@ -345,8 +349,8 @@ impl eframe::App for App {
                     }
                     ui.label(
                         RichText::new(format!(
-                            "{} row(s) were repaired or flagged (see the DQ_Issues column) · {} value(s) couldn't be converted (rejected_values.csv) · {} label change(s) (value_mappings.csv)",
-                            res.flagged_rows, res.rejected, res.mappings.len()
+                            "{} row(s) with problems (DQ_Status = Warning/Error) · {} row(s) repaired (DQ_Repairs) · {} value(s) couldn't be converted (rejected_values.csv) · {} label change(s) (value_mappings.csv)",
+                            res.flagged_rows, res.repaired_rows, res.rejected, res.mappings.len()
                         ))
                         .weak(),
                     );

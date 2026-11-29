@@ -236,13 +236,13 @@ fn messy_workbook() -> R {
 
     // tables & roles: Jan+Feb stacked (same columns), Products dimension, pivot separate
     let names: Vec<(&str, &str)> = res.tables.iter().map(|t| (t.name.as_str(), t.role.as_str())).collect();
-    assert_eq!(names, [("Jan_2026", "fact table"), ("Products", "dimension table"), ("Pivot_Region", "report sheet, unpivoted")], "{names:?}");
+    assert_eq!(names, [("Jan_to_Feb_2026", "fact table"), ("Products", "dimension table"), ("Pivot_Region", "report sheet, unpivoted")], "{names:?}");
     let fact = &res.tables[0];
     assert_eq!(fact.rows, 50, "30 Jan + 20 Feb; duplicate and 'Europe Total' removed");
     assert_eq!(fact.key.as_deref(), Some("OrderID"));
 
     // types in the Parquet file
-    let file = File::open(out.join("Jan_2026.parquet"))?;
+    let file = File::open(out.join("Jan_to_Feb_2026.parquet"))?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let schema = reader.schema().clone();
     let ty = |n: &str| schema.field_with_name(n).unwrap().data_type().clone();
@@ -252,19 +252,19 @@ fn messy_workbook() -> R {
     assert_eq!(ty("Discount"), DataType::Float64);
 
     // labels standardized
-    assert_eq!(profile(&res, "Jan_2026", "Region").distinct, 2, "APAC/EU/Europe./… → 2 regions");
-    assert_eq!(profile(&res, "Jan_2026", "Category").distinct, 3, "Elec. → Electronics, blanks filled");
-    assert_eq!(profile(&res, "Jan_2026", "Category").blanks, 0);
-    assert_eq!(profile(&res, "Jan_2026", "Sales_Rep").distinct, 2, "'Cole, Daniel' → 'Daniel Cole'");
-    assert_eq!(profile(&res, "Jan_2026", "ProductID").distinct, 3);
-    assert_eq!(profile(&res, "Jan_2026", "Unit_Price").blanks, 0, "210,22 is a decimal comma, not blanked");
-    assert!(profile(&res, "Jan_2026", "Discount").description.contains("to 0.10"), "5 / 10 rescaled to 0.05 / 0.10: {}", profile(&res, "Jan_2026", "Discount").description);
-    assert!(profile(&res, "Jan_2026", "Order_Date").description.contains("2026-01-01 to 2026-02-20"), "{}", profile(&res, "Jan_2026", "Order_Date").description);
+    assert_eq!(profile(&res, "Jan_to_Feb_2026", "Region").distinct, 2, "APAC/EU/Europe./… → 2 regions");
+    assert_eq!(profile(&res, "Jan_to_Feb_2026", "Category").distinct, 3, "Elec. → Electronics, blanks filled");
+    assert_eq!(profile(&res, "Jan_to_Feb_2026", "Category").blanks, 0);
+    assert_eq!(profile(&res, "Jan_to_Feb_2026", "Sales_Rep").distinct, 2, "'Cole, Daniel' → 'Daniel Cole'");
+    assert_eq!(profile(&res, "Jan_to_Feb_2026", "ProductID").distinct, 3);
+    assert_eq!(profile(&res, "Jan_to_Feb_2026", "Unit_Price").blanks, 0, "210,22 is a decimal comma, not blanked");
+    assert!(profile(&res, "Jan_to_Feb_2026", "Discount").description.contains("to 0.10"), "5 / 10 rescaled to 0.05 / 0.10: {}", profile(&res, "Jan_to_Feb_2026", "Discount").description);
+    assert!(profile(&res, "Jan_to_Feb_2026", "Order_Date").description.contains("2026-01-01 to 2026-02-20"), "{}", profile(&res, "Jan_to_Feb_2026", "Order_Date").description);
     assert_eq!(res.rejected, 0);
 
     // the pivot reconciles exactly with the cleaned facts
     assert!(res.checks.iter().any(|c| c.ok && c.text.contains("Reconciliation") && c.text.contains("(100%)")), "{:#?}", res.checks);
-    assert!(res.relationships.iter().any(|r| r.contains("Jan_2026.ProductID → Products.ProductID")), "{:?}", res.relationships);
+    assert!(res.relationships.iter().any(|r| r.contains("Jan_to_Feb_2026.ProductID → Products.ProductID")), "{:?}", res.relationships);
 
     // privacy: rep names, README text never reach the prompt; categories do
     for secret in ["Daniel", "Maria", "CONFIDENTIAL", "Laptop A1"] {
@@ -274,7 +274,7 @@ fn messy_workbook() -> R {
     assert!(res.prompt.contains("**Domain / Department:** Sales"));
     assert!(res.prompt.contains("Duplicate rows removed (same OrderID): 1"));
     assert!(!res.prompt.contains("Text dates converted to real dates: 0"));
-    for f in ["Jan_2026.parquet", "Products.parquet", "Pivot_Region.parquet", "value_mappings.csv", "claude_prompt.md", "schema_summary.md"] {
+    for f in ["Jan_to_Feb_2026.parquet", "Products.parquet", "Pivot_Region.parquet", "value_mappings.csv", "claude_prompt.md", "schema_summary.md"] {
         assert!(out.join(f).exists(), "{f} missing");
     }
 

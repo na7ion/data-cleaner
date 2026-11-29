@@ -16,14 +16,45 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// The table as written: plus a DQ_Issues column when any row has issues.
+/// The table as written, plus data-quality columns when any row has findings:
+/// DQ_Status (Clean / Repaired / Warning / Error), DQ_Issues (problems only)
+/// and DQ_Repairs (what DataPrep filled or corrected).
 pub(crate) fn with_dq_column(t: &Table) -> Table {
     let mut out = t.clone();
-    if t.issues.iter().any(|i| !i.is_empty()) {
-        let vals = t.issues.iter().map(|i| if i.is_empty() { None } else { Some(i.join("; ")) }).collect();
-        out.columns.push(Column { name: "DQ_Issues".into(), data: ColumnData::Text(vals) });
+    if t.issues.iter().all(|i| i.is_empty()) {
+        return out;
     }
+    let mut status = Vec::new();
+    let mut problems = Vec::new();
+    let mut repairs = Vec::new();
+    for row in &t.issues {
+        let (p, r): (Vec<&String>, Vec<&String>) = row.iter().partition(|s| crate::severity(s) != crate::Severity::Repair);
+        let worst = row.iter().map(|s| crate::severity(s)).max();
+        status.push(Some(match worst { None => "Clean", Some(s) => s.label() }.to_string()));
+        problems.push((!p.is_empty()).then(|| p.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")));
+        repairs.push((!r.is_empty()).then(|| r.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")));
+    }
+    out.columns.push(Column { name: "DQ_Status".into(), data: ColumnData::Text(status) });
+    out.columns.push(Column { name: "DQ_Issues".into(), data: ColumnData::Text(problems) });
+    out.columns.push(Column { name: "DQ_Repairs".into(), data: ColumnData::Text(repairs) });
     out
+}
+
+/// dq_log.csv: one line per finding (table, source row, severity, type, column, detail).
+pub(crate) fn dq_log(tables: &[Table], path: &Path) -> Result<usize> {
+    let mut rows = Vec::new();
+    for t in tables {
+        for (i, list) in t.issues.iter().enumerate() {
+            for s in list {
+                let (kind, detail) = s.split_once(':').unwrap_or((s.as_str(), ""));
+                let (ty, col) = kind.split_once(' ').unwrap_or((kind, ""));
+                rows.push(vec![t.name.clone(), t.origin[i].clone(), crate::severity(s).label().to_string(), ty.to_string(), col.to_string(), detail.trim().to_string()]);
+            }
+        }
+    }
+    let n = rows.len();
+    csv_rows(path, &["Table", "Source_Row", "Severity", "Type", "Column", "Detail"], rows.into_iter())?;
+    Ok(n)
 }
 
 pub(crate) fn parquet(t: &Table, path: &Path) -> Result<()> {
@@ -97,4 +128,8 @@ pub(crate) fn rejected(r: &[Rejected], path: &Path) -> Result<()> {
         &["Table", "Source_Row", "Column", "Raw_Value", "Reason"],
         r.iter().map(|x| vec![x.table.clone(), x.origin.clone(), x.column.clone(), x.raw.clone(), x.reason.clone()]),
     )
+}
+
+pub(crate) fn removed(r: &[(String, String, String)], path: &Path) -> Result<()> {
+    csv_rows(path, &["Table_or_Sheet", "Source_Row", "Why_Removed"], r.iter().map(|x| vec![x.0.clone(), x.1.clone(), x.2.clone()]))
 }

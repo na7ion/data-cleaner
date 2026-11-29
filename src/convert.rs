@@ -239,6 +239,27 @@ pub(crate) fn convert_column(
         }
         let mut vals: Vec<Option<f64>> = parsed.iter().map(|p| p.map(|x| x.value)).collect();
 
+        // "1,234" / "1.234" with nothing in the column to say which separator is decimal
+        if !parse::column_has_number_evidence(&texts) {
+            let amb: Vec<usize> = (0..n)
+                .filter(|&i| matches!(&cells[i], Cell::Text(s) if parse::is_ambiguous_number(s)) && vals[i].is_some())
+                .collect();
+            if !amb.is_empty() {
+                for &i in &amb {
+                    issues[i].push(format!("Ambiguous {name}: '{}' read as {}", cells[i].label(), crate::fmt_float(vals[i].unwrap())));
+                }
+                let ex = &cells[amb[0]];
+                ctx.warnings.push(format!(
+                    "{table}.{name}: {} value(s) like '{}' could mean {} or {} — nothing in the column shows which separator is the decimal one. Read as {}; check against the source (flagged as Ambiguous).",
+                    amb.len(),
+                    ex.label(),
+                    crate::fmt_float(vals[amb[0]].unwrap()),
+                    if ex.label().contains(',') { ex.label().replace(',', ".") } else { ex.label().replace('.', "") },
+                    crate::fmt_float(vals[amb[0]].unwrap())
+                ));
+            }
+        }
+
         // percent written on two scales (0.10 and 10) in one column
         let pct_written = parsed.iter().flatten().filter(|p| p.percent).count();
         if pct_written > 0 || fraction_hint(name) {
