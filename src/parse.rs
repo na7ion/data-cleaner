@@ -86,6 +86,19 @@ pub(crate) fn parse_number(s: &str, dc_locale: bool) -> Option<Num> {
         neg = true;
         t = t[1..t.len() - 1].trim().to_string();
     }
+    // sign written before a currency code ("-USD 413.16", "+EUR 5")
+    if let Some(rest) = t.strip_prefix('-') {
+        let r = rest.trim_start();
+        if r.len() > 3 && CURRENCY_CODES.iter().any(|c| r.to_ascii_uppercase().starts_with(c)) {
+            neg = !neg;
+            t = r.to_string();
+        }
+    } else if let Some(rest) = t.strip_prefix('+') {
+        let r = rest.trim_start();
+        if r.len() > 3 && CURRENCY_CODES.iter().any(|c| r.to_ascii_uppercase().starts_with(c)) {
+            t = r.to_string();
+        }
+    }
     let mut currency: Option<&'static str> = None;
     for (sym, code) in [('$', "USD"), ('€', "EUR"), ('£', "GBP"), ('₱', "PHP"), ('¥', "JPY"), ('₹', "INR")] {
         if t.contains(sym) {
@@ -473,10 +486,8 @@ pub(crate) fn resolve_dates(cells: &[Cell], day_first: bool) -> Option<DateResol
                 // compact YYYYMMDD ("20240309")
                 NaiveDate::parse_from_str(d, "%Y%m%d").ok().filter(|x| year_ok(x.year()))
             } else if has_letters {
-                NAMED_FORMATS
-                    .iter()
-                    .find_map(|f| NaiveDate::parse_from_str(d, f).ok())
-                    .filter(|x| year_ok(x.year()))
+                // keep trying formats until one gives a plausible year ("08-Jan-22" is 2022, not 22 AD)
+                NAMED_FORMATS.iter().find_map(|f| NaiveDate::parse_from_str(d, f).ok().filter(|x| year_ok(x.year())))
             } else if let Some(p) = numeric_parts(d) {
                 let segs: Vec<&str> = d.split(['/', '-', '.']).collect();
                 let (fl, ll) = (segs[0].len(), segs[2].len());
@@ -558,6 +569,11 @@ mod tests {
         assert_eq!(n("USD 1078.42"), Some(1078.42));
         assert_eq!(n("834.46 USD"), Some(834.46));
         assert_eq!(n("1,078.42 USD"), Some(1078.42));
+        assert_eq!(n("-USD 1,727.28"), Some(-1727.28));
+        assert_eq!(n("- USD 413.16"), Some(-413.16));
+        assert_eq!(n("+EUR 5"), Some(5.0));
+        assert_eq!(n("USD -12.5"), Some(-12.5));
+        assert_eq!(n("-USDX 5"), None);
         assert_eq!(n("(200)"), Some(-200.0));
         assert_eq!(n("12.5%"), Some(0.125));
         assert_eq!(n("10.0 %"), Some(0.1));
@@ -598,6 +614,8 @@ mod tests {
         assert_eq!(v[6], d(2026, 1, 15)); // "/" shape proven month-first
         assert_eq!(v[7], d(2026, 2, 3));
         assert_eq!(dates(&["20240309", "2024-03-10"], false)[0], d(2024, 3, 9));
+        assert_eq!(dates(&["08-Jan-22", "19-Dec-23"], false)[0], d(2022, 1, 8), "two-digit year with a month name");
+        assert_eq!(dates(&["02/12/22", "27/11/24"], false)[0], d(2022, 12, 2), "two-digit year, day-first proven by 27");
     }
 
     #[test]

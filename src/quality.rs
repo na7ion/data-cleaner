@@ -54,9 +54,61 @@ fn find_key(t: &Table) -> Option<usize> {
     None
 }
 
+/// An ID column plus a line/item/sequence column that together identify each row
+/// (OrderID repeats across the lines of one order; OrderID + LineNo does not).
+fn find_composite_key(t: &Table) -> Option<(usize, usize)> {
+    let n = t.rows();
+    if n < 2 {
+        return None;
+    }
+    let seq_words = ["line", "lineno", "linenumber", "item", "itemno", "seq", "sequence", "position", "pos", "lineitem"];
+    for a in (0..t.columns.len()).filter(|&j| id_like_name(&t.columns[j].name) && matches!(t.columns[j].data, ColumnData::Text(_) | ColumnData::Int(_))) {
+        let filled = (0..n).filter(|&i| key_value(&t.columns[a].data, i).is_some()).count();
+        if (filled as f64) < 0.95 * n as f64 {
+            continue;
+        }
+        for b in (0..t.columns.len()).filter(|&j| j != a) {
+            let toks = crate::report::name_tokens(&t.columns[b].name);
+            if !toks.iter().any(|w| seq_words.contains(&w.as_str())) && !seq_words.contains(&ncol(&t.columns[b].name).as_str()) {
+                continue;
+            }
+            let pairs: Vec<String> = (0..n).filter_map(|i| Some(format!("{}|{}", key_value(&t.columns[a].data, i)?, t.columns[b].data.display(i)))).collect();
+            let distinct = pairs.iter().collect::<HashSet<_>>().len();
+            if distinct as f64 >= 0.95 * pairs.len() as f64 {
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
+/// The row's business key (one column, or two for OrderID + LineNo).
+pub(crate) fn row_key(t: &Table, i: usize) -> Option<String> {
+    let k = key_value(&t.columns[t.key?].data, i)?;
+    Some(match t.key2 {
+        Some(k2) => format!("{k}|{}", t.columns[k2].data.display(i)),
+        None => k,
+    })
+}
+
+fn key_label(t: &Table) -> String {
+    match (t.key, t.key2) {
+        (Some(a), Some(b)) => format!("{} + {}", t.columns[a].name, t.columns[b].name),
+        (Some(a), None) => t.columns[a].name.clone(),
+        _ => String::new(),
+    }
+}
+
 pub(crate) fn detect_keys_and_roles(tables: &mut [Table], ctx: &mut Ctx) {
     for t in tables.iter_mut().filter(|t| t.role != Role::Report) {
         t.key = find_key(t);
+        t.key2 = None;
+        if t.key.is_none() {
+            if let Some((a, b)) = find_composite_key(t) {
+                t.key = Some(a);
+                t.key2 = Some(b);
+            }
+        }
     }
     // a smaller table whose ID column a bigger table uses is a master even if its IDs
     // repeat (raw_products: 10 IDs on 13 rows) — the duplicates are dealt with later
@@ -171,7 +223,7 @@ pub(crate) fn dedupe(tables: &mut [Table], ctx: &mut Ctx) {
             let mut near_flag: Vec<(usize, usize, String)> = Vec::new();
             let mut flag: Vec<(usize, usize, String)> = Vec::new();
             for i in 0..n {
-                let Some(v) = key_value(&t.columns[k].data, i) else { continue };
+                let Some(v) = row_key(t, i) else { continue };
                 match first.get(&v) {
                     Some(&f) => {
                         let differing: Vec<String> = t
@@ -204,7 +256,7 @@ pub(crate) fn dedupe(tables: &mut [Table], ctx: &mut Ctx) {
                     }
                 }
             }
-            let kname = t.columns[k].name.clone();
+            let kname = key_label(t);
             for (i, f, cols) in &near_flag {
                 t.issues[*i].push(format!("Near-duplicate {kname}: same as {} except {cols} — kept for review (tick \"Remove near-duplicates\" to keep only the first)", t.origin[*f]));
             }
@@ -885,6 +937,27 @@ pub(crate) fn flag_invalid_and_outliers(tables: &mut [Table], ctx: &mut Ctx) {
     let rules = ctx.rules.clone();
     for t in tables.iter_mut().filter(|t| t.role != Role::Report) {
         let n = t.rows();
+        // return lines: negative quantity, and the revenue is the matching negative amount
+        let returns: HashSet<usize> = match (rules.allow_returns, find_any(t, QTY), find_any(t, PRICE), find_any(t, REV)) {
+            (true, Some(q), Some(p), Some(r)) => {
+                let d = find_any(t, DISC);
+                (0..n)
+                    .filter(|&i| {
+                        let (Some(qv), Some(pv), Some(rv)) = (t.columns[q].data.f64_at(i), t.columns[p].data.f64_at(i), t.columns[r].data.f64_at(i)) else { return false };
+                        let dv = d.and_then(|d| t.columns[d].data.f64_at(i)).unwrap_or(0.0);
+                        let e = qv * pv * (1.0 - dv);
+                        qv < 0.0 && rv < 0.0 && pv > 0.0 && (rv - e).abs() <= 0.011 + 0.001 * e.abs()
+                    })
+                    .collect()
+            }
+            _ => HashSet::new(),
+        };
+        for &i in &returns {
+            t.issues[i].push("Return line: negative quantity with matching negative amounts (kept and included in totals)".into());
+        }
+        if !returns.is_empty() {
+            ctx.notes.push(format!("Table '{}': {} return line(s) (negative quantity and matching negative amounts) kept and flagged as Return — set allow_returns = no in dataprep_rules.ini to treat them as errors.", t.name, returns.len()));
+        }
         for j in 0..t.columns.len() {
             if !t.columns[j].data.is_numeric() || Some(j) == t.key {
                 continue;
@@ -905,6 +978,9 @@ pub(crate) fn flag_invalid_and_outliers(tables: &mut [Table], ctx: &mut Ctx) {
                     t.issues[i].push(format!("Placeholder {name}: {} looks like a filler value, not a real number", crate::fmt_float(v)));
                     sentinel += 1;
                     continue;
+                }
+                if returns.contains(&i) && v < 0.0 {
+                    continue; // a return line's negative quantity / amount / cost is expected
                 }
                 if let Some(why) = bound.as_ref().and_then(|b| b.check(v)) {
                     t.issues[i].push(format!("Rule {name}: {} {why} (rule '{}')", crate::fmt_float(v), bound.as_ref().unwrap().pattern));
@@ -1159,9 +1235,13 @@ pub(crate) fn drop_blank_columns(tables: &mut [Table], ctx: &mut Ctx) {
         if dropped.is_empty() {
             continue;
         }
-        let key_name = t.key.map(|k| t.columns[k].name.clone());
+        let names: Vec<Option<String>> = [t.key, t.key2, t.alt_key].iter().map(|k| k.map(|k| t.columns[k].name.clone())).collect();
         t.columns.retain(|c| !empty(c));
-        t.key = key_name.and_then(|k| t.columns.iter().position(|c| c.name == k));
+        let pos = |n: &Option<String>| n.as_ref().and_then(|k| t.columns.iter().position(|c| &c.name == k));
+        let (k1, k2, ak) = (pos(&names[0]), pos(&names[1]), pos(&names[2]));
+        t.key = k1;
+        t.key2 = k2;
+        t.alt_key = ak;
         ctx.notes.push(format!("Table '{}': removed {} completely blank column(s): {}.", t.name, before - t.columns.len(), dropped.join(", ")));
     }
 }
@@ -1187,15 +1267,15 @@ pub(crate) fn final_checks(tables: &[Table], ctx: &mut Ctx) {
                 checks.push(QualityCheck { ok: false, text: format!("{}.{} looks like a date column but is still text.", t.name, c.name) });
             }
         }
-        if let Some(k) = t.key {
-            let vals: Vec<String> = (0..t.rows()).filter_map(|i| key_value(&t.columns[k].data, i)).collect();
+        if t.key.is_some() {
+            let vals: Vec<String> = (0..t.rows()).filter_map(|i| row_key(t, i)).collect();
             let distinct = vals.iter().collect::<HashSet<_>>().len();
             checks.push(QualityCheck {
                 ok: distinct == vals.len(),
                 text: if distinct == vals.len() {
-                    format!("{}.{} is a unique key ({} rows).", t.name, t.columns[k].name, t.rows())
+                    format!("{}.{} is a unique key ({} rows).", t.name, key_label(t), t.rows())
                 } else {
-                    format!("{}.{} has {} duplicate value(s).", t.name, t.columns[k].name, vals.len() - distinct)
+                    format!("{}.{} has {} duplicate value(s).", t.name, key_label(t), vals.len() - distinct)
                 },
             });
         }
@@ -1246,6 +1326,7 @@ pub(crate) fn split_quarantine(tables: &mut Vec<Table>, ctx: &mut Ctx) {
         q.name = format!("{}_quarantine", t.name);
         q.role = Role::Quarantine;
         q.key = None;
+        q.key2 = None;
         q.alt_key = None;
         q.pivot = None;
         t.retain_rows(&keep);

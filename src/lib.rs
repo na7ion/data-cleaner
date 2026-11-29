@@ -493,6 +493,8 @@ pub(crate) struct Table {
     /// Data-quality issues per row (become the DQ_Issues column).
     pub issues: Vec<Vec<String>>,
     pub key: Option<usize>,
+    /// second key column when one column alone isn't unique (OrderID + LineNo)
+    pub key2: Option<usize>,
     /// per output column: (filled cells, distinct values) before cleaning
     pub before: HashMap<String, (usize, usize)>,
     /// a unique name column other tables refer to (Stores.Store), when they don't use the ID

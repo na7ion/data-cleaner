@@ -137,19 +137,29 @@ fn singular(k: &str) -> String {
     k.split(' ').map(singular_word).collect::<Vec<_>>().join(" ")
 }
 
+/// Edit distance where swapping two neighbouring letters counts as one edit
+/// ("Euorpe" → "Europe" = 1).
 fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        let mut cur = vec![i; b.len() + 1];
-        for j in 1..=b.len() {
-            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
-        }
-        prev = cur;
+    let (n, m) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
     }
-    prev[b.len()]
+    for j in 0..=m {
+        d[0][j] = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[n][m]
 }
 
 fn is_subsequence(short: &str, long: &str) -> bool {
@@ -332,9 +342,10 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
         // known aliases (only if the canonical value exists in this family)
         for (i, k) in keys.iter().enumerate() {
             let ck = compact(k);
+            // long alias spellings tolerate one slip ("Deutchland" = "Deutschland")
             let hit = KNOWN_ALIASES
                 .iter()
-                .filter(|(v, _)| compact(v) == ck)
+                .filter(|(v, _)| compact(v) == ck || (ck.len() >= 8 && !has_digit(&ck) && levenshtein(&compact(v), &ck) <= 1))
                 .find_map(|(_, canon)| key_idx.get(&compact(canon)).copied().filter(|&ci| ci != i));
             if let Some(ci) = hit {
                 full.union(i, ci);
@@ -826,6 +837,9 @@ mod tests {
         assert_eq!(m.get("Mla Branch"), Some(&Some("Manila Branch".into())));
         assert_eq!(m.get("HO"), Some(&Some("Head Office".into())));
         assert_eq!(m.get("Fed Ex"), Some(&Some("FedEx".into())));
+        let m = resolve(&[("Europe", 9000), ("Euorpe", 400), ("Germany", 3000), ("Deutchland", 120)]);
+        assert_eq!(m.get("Euorpe"), Some(&Some("Europe".into())), "swapped letters are one slip");
+        assert_eq!(m.get("Deutchland"), Some(&Some("Germany".into())), "misspelled known alias");
         let m = resolve(&[("Paid", 150), ("Partially Paid", 66), ("Unpaid", 60), ("Partial", 11), ("Not Started", 40), ("Started", 200)]);
         assert!(m.get("Partially Paid").is_none(), "qualifier words block merges");
         assert!(m.get("Not Started").is_none());

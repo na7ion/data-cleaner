@@ -338,6 +338,7 @@ pub(crate) fn unpivot(s: &Sheet, h: &Header, p: &PivotSheet, ctx: &mut Ctx) -> O
         origin,
         issues: vec![Vec::new(); n],
         key: None,
+        key2: None,
         before: HashMap::new(),
         alt_key: None,
         pivot: Some(PivotMeta { title: p.title.clone(), granularity: gran, id_names, has_measure }),

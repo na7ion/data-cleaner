@@ -64,13 +64,16 @@ In Power BI, click **Refresh**.
 
 ## What DataPrep fixes automatically
 - Report titles above the headers, blank rows, Total / Subtotal rows (including "Europe Total")
-- Numbers stored as text: `$1,200.50`, `USD 1078.42`, `210,22`, `(300)`, `15%`
-- Dates in mixed formats (`2024.09.27`, `July 07, 2024`, `06-12-2023`, real Excel dates).
+- Numbers stored as text: `$1,200.50`, `USD 1078.42`, `-USD 413.16`, `210,22`, `(300)`, `15%`
+- Dates in mixed formats (`2024.09.27`, `July 07, 2024`, `06-12-2023`, `08-Jan-22`, real Excel dates).
   The day/month order is worked out from the data.
 - Percent written two ways in one column (`10` and `0.10`)
 - Label variants: `europe`, `Europe.`, `EU` and `APAC` all become one spelling; so do `Cole, Daniel`
   and `Daniel Cole`; `Elec.` becomes `Electronics`
-- Duplicate IDs (e.g. the same OrderID twice)
+- Duplicate IDs (e.g. the same OrderID twice, or the same OrderID + LineNo)
+- Return lines: a row with a negative quantity whose revenue is the matching negative amount
+  (e.g. Qty `-2`, Price `100`, Revenue `-200`) is kept, flagged **Return line**, and counted in totals.
+  A negative quantity whose amounts don't add up is quarantined. See `allow_returns` below.
 - Blanks that can be looked up: Category from the Products sheet, Region from Country, and similar
 - Rows where Revenue ≠ Quantity × Price × (1 − Discount): the one wrong value is repaired when
   the other two (and the master sheet) agree. Otherwise the row is flagged.
@@ -91,8 +94,11 @@ In Power BI, click **Refresh**.
   ```
   `*` means any column; an empty `To` blanks the value. Your rules are applied first.
   To turn automatic label changes off entirely, untick *Standardize labels* under *More options*.
-- **Dates look wrong (month and day swapped)**: under *More options*, change *Text dates like 03/04/2026 mean*.
-  Rows where the order had to be guessed are marked *Ambiguous* in DQ_Issues.
+- **Dates look wrong (month and day swapped), or many dates are blank and marked *Ambiguous***:
+  when nothing in the file proves whether `03/04/2026` is 3 April or 4 March, DataPrep leaves the date
+  blank and writes *Ambiguous* in DQ_Issues instead of guessing. If you know the order, change
+  *Text dates like 03/04/2026 mean* under *More options*, or put `order = day_first` (or `month_first`)
+  under `[dates]` in `dataprep_rules.ini`. Then run again.
 
 ## Rules you can change: `dataprep_rules.ini`
 Every run writes **`dataprep_rules_template.ini`** to the output folder. Copy it to
@@ -101,7 +107,7 @@ Every run writes **`dataprep_rules_template.ini`** to the output folder. Copy it
 | Section | What it controls | Example |
 |---|---|---|
 | `[dates]` | How to read dates like 03/04/2026 when nothing proves the order. `auto` (default) leaves them **blank and flagged**. | `order = day_first` |
-| `[rules]` | Allowed range per column (matched by name). Values outside are flagged as **Rule** violations and quarantined. | `quantity = >0..10000`, `discount = 0..1` |
+| `[rules]` | Allowed range per column (matched by name). Values outside are flagged as **Rule** violations and quarantined. `allow_returns = yes` (default) keeps consistent return lines; `no` quarantines every negative quantity. | `quantity = >0..10000`, `discount = 0..1`, `allow_returns = no` |
 | `[sentinels]` | Filler numbers that mean "unknown" (all-9s like 999999 by default) | `values = -1, 12345` |
 | `[currency]` | Exchange rates. With a base and rates, converted columns like `unit_price_PHP` are added. | `base = PHP`, `USD = 56.50` |
 | `[quarantine]` | What goes to quarantine: placeholder numbers, rule violations, duplicate master IDs, outliers | `outliers = yes` |

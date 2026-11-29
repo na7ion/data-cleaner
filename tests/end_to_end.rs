@@ -340,3 +340,73 @@ fn pilot_regression() -> R {
     let _ = std::fs::remove_dir_all(&out);
     Ok(())
 }
+
+/// Return lines: a negative quantity whose revenue is the matching negative
+/// amount is kept (flagged "Return line", still valid for totals); a negative
+/// quantity whose revenue doesn't add up is quarantined; with
+/// `allow_returns = no` both are quarantined.
+#[test]
+fn return_lines() -> R {
+    let dir = std::env::temp_dir().join(format!("dataprep_returns_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let xlsx = dir.join("returns.xlsx");
+    {
+        let mut wb = Workbook::new();
+        let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
+        let ws = wb.add_worksheet();
+        ws.set_name("Sales")?;
+        for (j, h) in ["OrderID", "OrderDate", "ProductID", "Quantity", "UnitPrice", "Discount", "Revenue"].iter().enumerate() {
+            ws.write_string(0, j as u16, *h)?;
+        }
+        // (id, qty, price, discount, revenue)
+        let mut rows: Vec<(String, f64, f64, f64, f64)> = (0..40)
+            .map(|i| {
+                let (q, p, d) = (1.0 + (i % 5) as f64, 50.0 + i as f64, if i % 3 == 0 { 0.1 } else { 0.0 });
+                (format!("SO-{}", 1000 + i), q, p, d, r2(q * p * (1.0 - d)))
+            })
+            .collect();
+        rows.push(("SO-RET1".into(), -2.0, 100.0, 0.1, -180.0)); // consistent: -2 × 100 × 0.9
+        rows.push(("SO-RET2".into(), -2.0, 100.0, 0.0, -350.0)); // inconsistent
+        for (i, (id, q, p, d, rv)) in rows.iter().enumerate() {
+            let r = i as u32 + 1;
+            ws.write_string(r, 0, id)?;
+            ws.write_datetime_with_format(r, 1, &ExcelDateTime::from_ymd(2026, 3, 1 + (i % 28) as u8)?, &date_fmt)?;
+            ws.write_string(r, 2, format!("P{}", 1 + i % 3))?;
+            ws.write_number(r, 3, *q)?;
+            ws.write_number(r, 4, *p)?;
+            ws.write_number(r, 5, *d)?;
+            ws.write_number(r, 6, *rv)?;
+        }
+        wb.save(&xlsx)?;
+    }
+    let refs = vec![SheetRef { file: xlsx.clone(), sheet: "Sales".into() }];
+    let line = |csv: &str, id: &str| csv.lines().find(|l| l.contains(id)).map(str::to_string);
+
+    // default: allow_returns = yes
+    let out = dir.join("out");
+    let res = run(&refs, &Options::default(), &PromptContext::default(), &out)?;
+    let main = std::fs::read_to_string(out.join("cleaned_data.csv"))?;
+    let quar = std::fs::read_to_string(out.join("cleaned_data_quarantine.csv")).unwrap_or_default();
+    let ret1 = line(&main, "SO-RET1").expect("consistent return line stays in the main table");
+    assert!(ret1.contains("Return line") && ret1.contains("TRUE"), "{ret1}");
+    assert!(line(&quar, "SO-RET1").is_none());
+    assert!(line(&main, "SO-RET2").is_none(), "inconsistent negative line is not kept");
+    let ret2 = line(&quar, "SO-RET2").expect("inconsistent negative line is quarantined");
+    assert!(ret2.contains("Rule Quantity"), "{ret2}");
+    assert_eq!(res.tables.iter().find(|t| t.name == "cleaned_data").unwrap().rows, 41);
+
+    // allow_returns = no: both negative lines are quarantined
+    let out2 = dir.join("out_no");
+    std::fs::create_dir_all(&out2)?;
+    std::fs::write(out2.join("dataprep_rules.ini"), "[rules]\nallow_returns = no\n")?;
+    let res2 = run(&refs, &Options::default(), &PromptContext::default(), &out2)?;
+    let main2 = std::fs::read_to_string(out2.join("cleaned_data.csv"))?;
+    let quar2 = std::fs::read_to_string(out2.join("cleaned_data_quarantine.csv"))?;
+    assert!(!main2.contains("Return line"));
+    assert!(line(&main2, "SO-RET1").is_none() && line(&main2, "SO-RET2").is_none());
+    assert!(line(&quar2, "SO-RET1").is_some() && line(&quar2, "SO-RET2").is_some());
+    assert_eq!(res2.tables.iter().find(|t| t.name == "cleaned_data").unwrap().rows, 40);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

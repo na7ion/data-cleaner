@@ -63,6 +63,8 @@ pub(crate) struct Rules {
     pub bounds: Vec<Bound>,
     pub all_nines: bool,
     pub sentinels: Vec<f64>,
+    /// a negative quantity whose amounts are negative too and add up is a return line, not an error
+    pub allow_returns: bool,
     pub base_currency: Option<String>,
     pub rates: HashMap<String, f64>,
     pub quarantine_placeholders: bool,
@@ -93,6 +95,7 @@ impl Default for Rules {
             ],
             all_nines: true,
             sentinels: vec![],
+            allow_returns: true,
             base_currency: None,
             rates: HashMap::new(),
             quarantine_placeholders: true,
@@ -158,6 +161,7 @@ impl Rules {
                         }
                     }
                 }
+                "rules" if k == "allow_returns" => r.allow_returns = yes(v),
                 "rules" => match parse_bound(k, v) {
                     Some(b) => custom_bounds.push(b),
                     None => problems.push(format!("line {}: rule must look like  quantity = >0..10000", n + 1)),
@@ -238,6 +242,8 @@ impl Rules {
         for b in &self.bounds {
             s.push_str(&format!("{} = {}\n", b.pattern, b.text()));
         }
+        s.push_str("; a negative quantity whose revenue is the matching negative amount is a return line:\n; yes = keep it (flagged Return line, counted in totals); no = treat it as a rule violation\n");
+        s.push_str(&format!("allow_returns = {}\n", if self.allow_returns { "yes" } else { "no" }));
         s.push_str("\n[sentinels]\n; filler numbers that mean \"unknown\" (e.g. 999999): flagged and quarantined\n");
         s.push_str(&format!("all_nines = {}\n", if self.all_nines { "yes" } else { "no" }));
         s.push_str(&format!("values = {}\n", self.sentinels.iter().map(|v| crate::fmt_float(*v)).collect::<Vec<_>>().join(", ")));
@@ -289,5 +295,10 @@ mod tests {
         let (again, p2) = Rules::parse(&r.template());
         assert!(p2.is_empty(), "{p2:?}");
         assert_eq!(again.bounds, r.bounds);
+        assert!(again.allow_returns, "returns are allowed by default");
+        let (no_ret, _) = Rules::parse("[rules]\nallow_returns = no\n");
+        assert!(!no_ret.allow_returns);
+        let (again2, p3) = Rules::parse(&no_ret.template());
+        assert!(p3.is_empty() && !again2.allow_returns, "allow_returns round-trips through the template");
     }
 }

@@ -462,7 +462,7 @@ fn h8(o: &Out, rng: &mut Rng) -> Res {
         let truth = vec![
             "Products: 8 product IDs; the 2 junk duplicates (cost -150 / 999999) go to Products_quarantine and the good rows stay".to_string(),
             "Customers: 60 IDs, the 3 duplicated ones keep one row each; 3 rows quarantined".into(),
-            "Orders: qty 99999 (3), qty -3 (2) and total 999999999.99 (2) rows are quarantined with reasons".into(),
+            "Orders: qty 99999 (3), qty -3 (2, allow_returns = no) and total 999999999.99 (2) rows are quarantined with reasons".into(),
             "Channel: IG -> Instagram (abbreviation more common than the full form); Status: Shiped -> Shipped (equally common typo)".into(),
             "Order_ID 'N/A' (3 rows) flagged Missing Order_ID; currency php/₱/$ written as PHP/USD".into(),
             if custom {
@@ -472,12 +472,16 @@ fn h8(o: &Out, rng: &mut Rng) -> Res {
             },
         ];
         o.save(name, wb, &truth, None)?;
-        if custom {
-            std::fs::write(
-                o.root.join("truth").join(format!("{name}.ini")),
-                "[dates]\norder = day_first\n[rules]\nqty = >0..30\n[currency]\nbase = PHP\nUSD = 56\n",
-            )?;
-        }
+        // the audit treats a negative quantity as invalid even when its total adds up,
+        // so both variants turn return lines off (allow_returns defaults to yes)
+        std::fs::write(
+            o.root.join("truth").join(format!("{name}.ini")),
+            if custom {
+                "[dates]\norder = day_first\n[rules]\nqty = >0..30\nallow_returns = no\n[currency]\nbase = PHP\nUSD = 56\n"
+            } else {
+                "[rules]\nallow_returns = no\n"
+            },
+        )?;
     }
     Ok(())
 }

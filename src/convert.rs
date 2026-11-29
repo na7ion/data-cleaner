@@ -122,7 +122,7 @@ pub(crate) fn typed_table(
         out.push(Column { name: nm, data: ColumnData::Text(vals.into_iter().map(Some).collect()) });
     }
     merge_currency_columns(&name, &mut out, &origin, &mut issues, &currency_from, ctx);
-    Table { name, sheets, role: Role::Table, columns: out, origin, issues, key: None, before, alt_key: None, pivot: None }
+    Table { name, sheets, role: Role::Table, columns: out, origin, issues, key: None, key2: None, before, alt_key: None, pivot: None }
 }
 
 fn reject(ctx: &mut Ctx, table: &str, origin: &str, column: &str, raw: String, reason: &str) {
@@ -166,12 +166,15 @@ pub(crate) fn convert_column(
     if cells.iter().all(|c| c.is_null()) {
         return plain(ColumnData::Text(vec![None; n]));
     }
-    let threshold = if ctx.opts.coerce_mostly_numeric { 0.95 } else { 1.0 };
+    let threshold: f64 = if ctx.opts.coerce_mostly_numeric { 0.95 } else { 1.0 };
 
     // ---- dates
     if nonnull_real > 0 {
         if let Some(mut res) = parse::resolve_dates(&cells, ctx.opts.date_order == crate::DateOrder::DayFirst) {
             let ok = res.values.iter().flatten().count();
+            // a column named like a date converts when most of it parses; the rest is
+            // rejected and flagged one by one instead of keeping the whole column as text
+            let threshold = if crate::ncol(name).ends_with("date") || crate::ncol(name).contains("date") { f64::min(threshold, 0.8) } else { threshold };
             // impossible dates written like dates (31/31/2024) are invalid dates, not a sign of a text column
             let broken = res.failed.iter().filter(|&&i| matches!(&cells[i], Cell::Text(s) if parse::date_shaped(s))).count();
             if ok as f64 >= threshold * nonnull_real as f64 || (ok * 2 >= nonnull_real && (ok + broken) as f64 >= threshold * nonnull_real as f64) {

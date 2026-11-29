@@ -331,7 +331,7 @@ pub(crate) fn summarize(t: &Table, ctx: &Ctx) -> TableSummary {
         role: t.role.label().to_string(),
         sheets: t.sheets.clone(),
         rows: t.rows(),
-        key: t.key.map(|k| t.columns[k].name.clone()),
+        key: t.key.map(|k| match t.key2 { Some(k2) => format!("{} + {}", t.columns[k].name, t.columns[k2].name), None => t.columns[k].name.clone() }),
         profiles: t.columns.iter().map(|c| profile(c, ctx.opts.strict_privacy, &kinds)).collect(),
         preview_header: t.columns.iter().map(|c| c.name.clone()).collect(),
         preview: (0..preview_rows).map(|i| t.columns.iter().map(|c| c.data.display(i)).collect()).collect(),
