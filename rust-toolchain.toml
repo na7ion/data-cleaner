@@ -1,0 +1,5 @@
+# Pin the compiler so builds don't break when a newer Rust release
+# stops accepting code in older dependencies.
+[toolchain]
+channel = "1.91.0"
+profile = "minimal"
