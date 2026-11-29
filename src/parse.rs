@@ -1,0 +1,469 @@
+//! Parsing numbers and dates the way they actually appear in spreadsheets.
+
+use crate::Cell;
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use std::collections::HashMap;
+
+// ---------------------------------------------------------------------------
+// Numbers
+// ---------------------------------------------------------------------------
+
+const CURRENCY_CODES: &[&str] = &[
+    "USD", "EUR", "GBP", "JPY", "PHP", "INR", "AUD", "CAD", "SGD", "CNY", "HKD", "CHF", "NZD",
+    "ZAR", "AED", "SAR", "MXN", "BRL", "KRW", "IDR", "MYR", "THB", "VND", "SEK", "NOK", "DKK",
+    "PLN", "TRY", "RUB", "EGP", "ARS", "CLP", "COP", "PEN",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Num {
+    pub value: f64,
+    /// written with a % sign (value already divided by 100)
+    pub percent: bool,
+    /// used a decimal comma ("210,22")
+    pub decimal_comma: bool,
+}
+
+fn groups_ok(int: &str, sep: char) -> bool {
+    let parts: Vec<&str> = int.split(sep).collect();
+    if parts.len() == 1 {
+        return !int.is_empty();
+    }
+    !parts[0].is_empty() && parts[0].len() <= 3 && parts[1..].iter().all(|p| p.len() == 3)
+}
+
+/// Returns a plain "1234.56" string, or None if separators make no sense.
+/// `dc_locale`: the column uses decimal commas, so "1,234" means 1.234.
+fn normalize_separators(t: &str, dc_locale: bool) -> Option<(String, bool)> {
+    let has_dot = t.contains('.');
+    let has_comma = t.contains(',');
+    if has_dot && has_comma {
+        let last_dot = t.rfind('.').unwrap();
+        let last_comma = t.rfind(',').unwrap();
+        if last_comma > last_dot {
+            // 1.234,56
+            let (int, frac) = (&t[..last_comma], &t[last_comma + 1..]);
+            if !groups_ok(int, '.') || frac.is_empty() {
+                return None;
+            }
+            Some((format!("{}.{}", int.replace('.', ""), frac), true))
+        } else {
+            // 1,234.56
+            let (int, frac) = (&t[..last_dot], &t[last_dot + 1..]);
+            if !groups_ok(int, ',') {
+                return None;
+            }
+            Some((format!("{}.{}", int.replace(',', ""), frac), false))
+        }
+    } else if has_comma {
+        let parts: Vec<&str> = t.split(',').collect();
+        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() && (parts[1].len() != 3 || dc_locale) {
+            Some((format!("{}.{}", parts[0], parts[1]), true))
+        } else if groups_ok(t, ',') {
+            Some((t.replace(',', ""), false))
+        } else {
+            None
+        }
+    } else if has_dot && t.matches('.').count() > 1 {
+        groups_ok(t, '.').then(|| (t.replace('.', ""), false))
+    } else {
+        Some((t.to_string(), false))
+    }
+}
+
+/// Parse "$1,234.50", "USD 1078.42", "834.46 USD", "210,22", "(300)", "15%",
+/// "10.0 %", "1.234,56". Leading-zero codes ("00123") are not numbers.
+pub(crate) fn parse_number(s: &str, dc_locale: bool) -> Option<Num> {
+    let mut t = s.trim().to_string();
+    if t.is_empty() {
+        return None;
+    }
+    let mut neg = false;
+    if t.len() > 2 && t.starts_with('(') && t.ends_with(')') {
+        neg = true;
+        t = t[1..t.len() - 1].trim().to_string();
+    }
+    for _ in 0..2 {
+        let up = t.to_ascii_uppercase();
+        let mut changed = false;
+        for c in CURRENCY_CODES {
+            if t.len() > 3 && up.starts_with(c) && !t.as_bytes()[3].is_ascii_alphabetic() {
+                t = t[3..].trim().to_string();
+                changed = true;
+                break;
+            }
+            if t.len() > 3 && up.ends_with(c) && !t.as_bytes()[t.len() - 4].is_ascii_alphabetic() {
+                t = t[..t.len() - 3].trim().to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut t: String = t
+        .chars()
+        .filter(|c| !matches!(c, '$' | '€' | '£' | '¥' | '₱' | '₹' | '\u{a0}' | ' ' | '\''))
+        .collect();
+    if t.starts_with('-') {
+        neg = !neg;
+        t.remove(0);
+    } else if t.starts_with('+') {
+        t.remove(0);
+    }
+    // currency symbol after the sign ("-$5") was already removed above
+    let percent = t.ends_with('%');
+    if percent {
+        t.pop();
+    }
+    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',') {
+        return None;
+    }
+    if !t.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if t.len() > 1 && t.starts_with('0') && !t.starts_with("0.") && !t.starts_with("0,") {
+        return None; // 00123 is an ID
+    }
+    if t.chars().filter(|c| c.is_ascii_digit()).count() > 15 {
+        return None;
+    }
+    let (plain, decimal_comma) = normalize_separators(&t, dc_locale)?;
+    let mut v: f64 = plain.parse().ok()?;
+    if neg {
+        v = -v;
+    }
+    if percent {
+        v /= 100.0;
+    }
+    v.is_finite().then_some(Num { value: v, percent, decimal_comma })
+}
+
+/// Does this column write decimals with a comma? (any "12,5" / "1.234,56"
+/// and no "1,234.56").
+pub(crate) fn column_uses_decimal_comma(texts: &[&str]) -> bool {
+    let mut dc = 0;
+    let mut thousands_comma = 0;
+    for t in texts {
+        let t: String = t.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',').collect();
+        match (t.rfind(','), t.rfind('.')) {
+            (Some(c), Some(d)) if c > d => dc += 1,
+            (Some(c), Some(d)) if d > c => thousands_comma += 1,
+            (Some(c), None) if t[c + 1..].len() != 3 && t.matches(',').count() == 1 => dc += 1,
+            _ => {}
+        }
+    }
+    dc > 0 && thousands_comma == 0
+}
+
+// ---------------------------------------------------------------------------
+// Dates
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_iso(s: &str) -> Option<NaiveDateTime> {
+    let s = s.trim();
+    for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+        if let Ok(d) = NaiveDateTime::parse_from_str(s, f) {
+            return Some(d);
+        }
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0))
+}
+
+const NAMED_FORMATS: &[&str] = &[
+    "%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y", "%d %B %Y", "%d %b %Y", "%d-%b-%Y",
+    "%d-%B-%Y", "%d-%b-%y", "%d %b, %Y", "%b-%d-%Y", "%A, %B %d, %Y", "%a, %b %d, %Y",
+];
+
+fn year_ok(y: i32) -> bool {
+    (1900..=2200).contains(&y)
+}
+
+fn parse_time(t: &str) -> Option<NaiveTime> {
+    let t = t.trim();
+    for f in ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M", "%I:%M %p", "%I:%M:%S %p", "%I:%M%p"] {
+        if let Ok(x) = NaiveTime::parse_from_str(t, f) {
+            return Some(x);
+        }
+    }
+    None
+}
+
+fn shape(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_digit() { '9' } else if c.is_alphabetic() { 'a' } else { c })
+        .collect()
+}
+
+/// Split "15/01/2026 10:30" into date part and optional time part.
+fn split_time(s: &str) -> (&str, Option<&str>) {
+    let s = s.trim();
+    for sep in ['T', ' '] {
+        if let Some(p) = s.find(sep) {
+            let (d, t) = (&s[..p], &s[p + 1..]);
+            if t.contains(':') && !d.is_empty() {
+                return (d, Some(t));
+            }
+        }
+    }
+    (s, None)
+}
+
+/// Numeric date parts: "2024.09.27" → [2024, 9, 27]
+fn numeric_parts(d: &str) -> Option<[u32; 3]> {
+    let parts: Vec<&str> = d.split(['/', '-', '.']).collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || p.len() > 4 || !p.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    Some([parts[0].parse().ok()?, parts[1].parse().ok()?, parts[2].parse().ok()?])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Order {
+    Ymd,
+    Dmy,
+    Mdy,
+}
+
+fn make_date(p: [u32; 3], first_len: usize, last_len: usize, order: Order) -> Option<NaiveDate> {
+    let fix_year = |y: u32, len: usize| -> i32 {
+        if len == 2 {
+            if y < 70 { 2000 + y as i32 } else { 1900 + y as i32 }
+        } else {
+            y as i32
+        }
+    };
+    let (y, m, d) = match order {
+        Order::Ymd => (fix_year(p[0], first_len), p[1], p[2]),
+        Order::Dmy => (fix_year(p[2], last_len), p[1], p[0]),
+        Order::Mdy => (fix_year(p[2], last_len), p[0], p[1]),
+    };
+    if !year_ok(y) {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(y, m, d)
+}
+
+pub(crate) struct DateResolution {
+    pub values: Vec<Option<NaiveDateTime>>,
+    /// non-blank cells that could not be read as a date
+    pub failed: Vec<usize>,
+    /// rows where day/month order had to be assumed
+    pub ambiguous: Vec<usize>,
+    pub ambiguous_order: Option<Order>,
+    pub text_converted: usize,
+    pub serials: usize,
+}
+
+/// Try to read a column as dates. Day/month order is decided per text shape
+/// ("99/99/9999" and "99-99-9999" can differ): a first part > 12 proves
+/// day-first, a second part > 12 proves month-first.
+pub(crate) fn resolve_dates(cells: &[Cell], day_first: bool) -> Option<DateResolution> {
+    let nonnull = cells.iter().filter(|c| !c.is_null()).count();
+    if nonnull == 0 {
+        return None;
+    }
+    let dt_cells = cells.iter().filter(|c| matches!(c, Cell::DateTime(_))).count();
+
+    // group text values by shape
+    let mut by_shape: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, c) in cells.iter().enumerate() {
+        if let Cell::Text(s) = c {
+            let (d, _) = split_time(s);
+            by_shape.entry(shape(d)).or_default().push(i);
+        }
+    }
+    let mut values: Vec<Option<NaiveDateTime>> = vec![None; cells.len()];
+    let mut ambiguous = Vec::new();
+    let mut ambiguous_order = None;
+    let mut text_converted = 0;
+    let default = if day_first { Order::Dmy } else { Order::Mdy };
+
+    for (shp, idxs) in &by_shape {
+        let has_letters = shp.contains('a');
+        // decide order for numeric shapes
+        let mut order_for_shape: Option<Order> = None;
+        let mut mixed = false;
+        let mut evidence = false;
+        if !has_letters {
+            let mut dmy = false;
+            let mut mdy = false;
+            let mut ymd = false;
+            for &i in idxs {
+                let Cell::Text(s) = &cells[i] else { continue };
+                let (d, _) = split_time(s);
+                if let Some(p) = numeric_parts(d) {
+                    let first_len = d.split(['/', '-', '.']).next().map(|x| x.len()).unwrap_or(0);
+                    if first_len == 4 {
+                        ymd = true;
+                    } else if p[0] > 12 && p[1] <= 12 {
+                        dmy = true;
+                    } else if p[1] > 12 && p[0] <= 12 {
+                        mdy = true;
+                    }
+                }
+            }
+            order_for_shape = Some(if ymd {
+                Order::Ymd
+            } else if dmy && !mdy {
+                Order::Dmy
+            } else if mdy && !dmy {
+                Order::Mdy
+            } else {
+                mixed = dmy && mdy;
+                default
+            });
+            evidence = dmy || mdy;
+        }
+        for &i in idxs {
+            let Cell::Text(s) = &cells[i] else { continue };
+            let (d, t) = split_time(s);
+            let time = match t {
+                Some(t) => match parse_time(t) {
+                    Some(x) => x,
+                    None => continue,
+                },
+                None => NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+            };
+            let date = if has_letters {
+                NAMED_FORMATS
+                    .iter()
+                    .find_map(|f| NaiveDate::parse_from_str(d, f).ok())
+                    .filter(|x| year_ok(x.year()))
+            } else if let Some(p) = numeric_parts(d) {
+                let segs: Vec<&str> = d.split(['/', '-', '.']).collect();
+                let (fl, ll) = (segs[0].len(), segs[2].len());
+                let mut order = order_for_shape.unwrap_or(default);
+                if order != Order::Ymd {
+                    if mixed {
+                        // decide this value on its own evidence
+                        if p[0] > 12 {
+                            order = Order::Dmy;
+                        } else if p[1] > 12 {
+                            order = Order::Mdy;
+                        }
+                    }
+                    if p[0] <= 12 && p[1] <= 12 && p[0] != p[1] {
+                        let proven = !mixed && evidence;
+                        if !proven {
+                            ambiguous.push(i);
+                            ambiguous_order = Some(order);
+                        }
+                    }
+                }
+                make_date(p, fl, ll, order)
+            } else {
+                None
+            };
+            if let Some(dd) = date {
+                values[i] = Some(dd.and_time(time));
+                text_converted += 1;
+            }
+        }
+    }
+
+    // Excel serial numbers mixed into a date column
+    let date_like = dt_cells + text_converted;
+    let mut serials = 0;
+    for (i, c) in cells.iter().enumerate() {
+        match c {
+            Cell::DateTime(d) => values[i] = Some(*d),
+            Cell::Float(_) | Cell::Int(_) if date_like * 2 >= nonnull => {
+                let v = match c {
+                    Cell::Float(f) => *f,
+                    Cell::Int(n) => *n as f64,
+                    _ => unreachable!(),
+                };
+                if (20000.0..=80000.0).contains(&v) {
+                    let base = NaiveDate::from_ymd_opt(1899, 12, 30).unwrap().and_hms_opt(0, 0, 0).unwrap();
+                    let secs = (v * 86400.0).round() as i64;
+                    values[i] = Some(base + Duration::seconds(secs));
+                    serials += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if (date_like + serials) * 2 < nonnull {
+        return None; // not a date column
+    }
+    let failed = cells
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| !c.is_null() && values[*i].is_none())
+        .map(|(i, _)| i)
+        .collect();
+    Some(DateResolution { values, failed, ambiguous, ambiguous_order, text_converted, serials })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(s: &str) -> Option<f64> {
+        parse_number(s, false).map(|x| x.value)
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(n("1,234.50"), Some(1234.5));
+        assert_eq!(n("$15,400.50"), Some(15400.5));
+        assert_eq!(n("USD 1078.42"), Some(1078.42));
+        assert_eq!(n("834.46 USD"), Some(834.46));
+        assert_eq!(n("1,078.42 USD"), Some(1078.42));
+        assert_eq!(n("(200)"), Some(-200.0));
+        assert_eq!(n("12.5%"), Some(0.125));
+        assert_eq!(n("10.0 %"), Some(0.1));
+        assert_eq!(n("210,22"), Some(210.22));
+        assert_eq!(n("1077,11"), Some(1077.11));
+        assert_eq!(n("59,1"), Some(59.1));
+        assert_eq!(n("1.234,56"), Some(1234.56));
+        assert_eq!(n("1,234"), Some(1234.0));
+        assert_eq!(parse_number("1,234", true).map(|x| x.value), Some(1.234));
+        assert_eq!(n("00123"), None);
+        assert_eq!(n("abc"), None);
+        assert_eq!(n("2026-01-15"), None);
+        assert_eq!(n("ORD-1"), None);
+    }
+
+    fn dates(vals: &[&str], day_first: bool) -> Vec<Option<NaiveDate>> {
+        let cells: Vec<Cell> = vals.iter().map(|s| Cell::Text(s.to_string())).collect();
+        let r = resolve_dates(&cells, day_first).unwrap();
+        r.values.iter().map(|o| o.map(|d| d.date())).collect()
+    }
+
+    fn d(y: i32, m: u32, dd: u32) -> Option<NaiveDate> {
+        NaiveDate::from_ymd_opt(y, m, dd)
+    }
+
+    #[test]
+    fn mixed_date_formats() {
+        let v = dates(
+            &["2024.09.27", "July 07, 2024", "06-12-2023", "25-12-2023", "07 Sep 2024", "September 07, 2024", "01/15/2026", "02/03/2026"],
+            false,
+        );
+        assert_eq!(v[0], d(2024, 9, 27));
+        assert_eq!(v[1], d(2024, 7, 7));
+        assert_eq!(v[2], d(2023, 12, 6)); // "-" shape proven day-first by 25-12-2023
+        assert_eq!(v[3], d(2023, 12, 25));
+        assert_eq!(v[4], d(2024, 9, 7));
+        assert_eq!(v[5], d(2024, 9, 7));
+        assert_eq!(v[6], d(2026, 1, 15)); // "/" shape proven month-first
+        assert_eq!(v[7], d(2026, 2, 3));
+    }
+
+    #[test]
+    fn ambiguous_dates_are_reported() {
+        let cells: Vec<Cell> = ["03/04/2026", "05/06/2026"].iter().map(|s| Cell::Text(s.to_string())).collect();
+        let r = resolve_dates(&cells, true).unwrap();
+        assert_eq!(r.ambiguous.len(), 2);
+        assert_eq!(r.values[0].map(|x| x.date()), d(2026, 4, 3));
+        assert_eq!(dates(&["1/5/24"], false)[0], d(2024, 1, 5));
+    }
+
+    #[test]
+    fn non_dates() {
+        let cells: Vec<Cell> = ["Anna Ali", "Raj Kim"].iter().map(|s| Cell::Text(s.to_string())).collect();
+        assert!(resolve_dates(&cells, false).is_none());
+    }
+}
