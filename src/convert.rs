@@ -61,6 +61,8 @@ pub(crate) fn typed_table(
     let mut out = Vec::new();
     let mut taken: std::collections::HashSet<String> = columns.iter().map(|c| c.to_lowercase()).collect();
     let mut before: HashMap<String, (usize, usize)> = HashMap::new();
+    // (index of the extracted currency column, the amount column it came from)
+    let mut currency_from: Vec<(usize, String)> = Vec::new();
     for (cname, cells) in columns.into_iter().zip(cols_cells) {
         let filled = cells.iter().filter(|c| !c.is_null()).count();
         let distinct = cells.iter().filter(|c| !c.is_null()).map(|c| c.label()).collect::<std::collections::HashSet<_>>().len();
@@ -76,9 +78,10 @@ pub(crate) fn typed_table(
             _ => cname,
         };
         before.insert(final_name.clone(), (filled, distinct));
-        out.push(Column { name: final_name, data: conv.data });
+        out.push(Column { name: final_name.clone(), data: conv.data });
         if let Some((ename, data)) = conv.extra {
             let nm = crate::unique_name(&ename, &mut taken);
+            currency_from.push((out.len(), final_name.clone()));
             out.push(Column { name: nm, data });
         }
     }
@@ -86,6 +89,7 @@ pub(crate) fn typed_table(
         let nm = crate::unique_name(&ename, &mut taken);
         out.push(Column { name: nm, data: ColumnData::Text(vals.into_iter().map(Some).collect()) });
     }
+    merge_currency_columns(&name, &mut out, &origin, &mut issues, &currency_from, ctx);
     Table { name, sheets, role: Role::Table, columns: out, origin, issues, key: None, before, alt_key: None, pivot: None }
 }
 
@@ -136,7 +140,9 @@ pub(crate) fn convert_column(
     if nonnull_real > 0 {
         if let Some(res) = parse::resolve_dates(&cells, ctx.opts.day_first) {
             let ok = res.values.iter().flatten().count();
-            if ok as f64 >= threshold * nonnull_real as f64 {
+            // impossible dates written like dates (31/31/2024) are invalid dates, not a sign of a text column
+            let broken = res.failed.iter().filter(|&&i| matches!(&cells[i], Cell::Text(s) if parse::date_shaped(s))).count();
+            if ok as f64 >= threshold * nonnull_real as f64 || (ok * 2 >= nonnull_real && (ok + broken) as f64 >= threshold * nonnull_real as f64) {
                 for &i in &res.failed {
                     if is_na(&cells[i]) {
                         continue;
@@ -443,7 +449,7 @@ fn convert_units(
         vals.push(v.map(|x| (x * 10000.0).round() / 10000.0));
     }
     let t = tokens(name);
-    let rename = if tu.names.iter().any(|n| t.iter().any(|x| x == n)) { None } else { Some(format!("{name}_{}", tu.label)) };
+    let rename = if kind == UnitKind::Count || tu.names.iter().any(|n| t.iter().any(|x| x == n)) { None } else { Some(format!("{name}_{}", tu.label)) };
     ctx.notes.push(format!(
         "Column '{name}': {converted} value(s) with units (e.g. '12.5 kg', '4h 30m', '8:30') converted to {}{}{}.",
         tu.label,
@@ -458,4 +464,83 @@ fn convert_units(
         ColumnData::Float(vals)
     };
     Some(Converted { data, rename, extra: None })
+}
+
+/// "php", "₱", "PHP " → "PHP"; "$", "US$" → "USD"; unknown text kept as written.
+fn currency_code(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let up = t.to_uppercase();
+    let code = match up.as_str() {
+        "₱" | "P" | "PESO" | "PESOS" | "PHP" => "PHP",
+        "$" | "US$" | "USD" | "US DOLLAR" | "DOLLAR" => "USD",
+        "€" | "EUR" | "EURO" => "EUR",
+        "£" | "GBP" => "GBP",
+        "¥" | "JPY" | "YEN" => "JPY",
+        "₹" | "INR" => "INR",
+        _ => return Some(up),
+    };
+    Some(code.to_string())
+}
+
+/// When the sheet already has a currency column, keep ONE currency column:
+/// standardize it (php / ₱ → PHP), fill its blanks from the currency written
+/// with the amounts, and flag rows where the two disagree.
+fn merge_currency_columns(table: &str, out: &mut Vec<Column>, origin: &[String], issues: &mut [Vec<String>], from: &[(usize, String)], ctx: &mut Ctx) {
+    let is_cur = |n: &str| matches!(crate::ncol(n).as_str(), "currency" | "curr" | "currencycode" | "ccy");
+    let Some(ci) = out.iter().enumerate().position(|(k, c)| is_cur(&c.name) && c.data.is_text() && !from.iter().any(|(e, _)| *e == k)) else { return };
+    // standardize the existing column
+    let n = out[ci].data.len();
+    let cname = out[ci].name.clone();
+    let mut fixed = 0;
+    for i in 0..n {
+        let Some(v) = out[ci].data.text_at(i).map(|s| s.to_string()) else { continue };
+        let c = currency_code(&v);
+        if c.as_deref() != Some(v.as_str()) {
+            ctx.changes.push(crate::Change { table: table.to_string(), origin: origin[i].clone(), column: cname.clone(), old: v, new: c.clone().unwrap_or_default(), reason: "currency written as an ISO code".into() });
+            out[ci].data.set_text(i, c);
+            fixed += 1;
+        }
+    }
+    if fixed > 0 {
+        ctx.applied("Currency values written as ISO codes (php, ₱ → PHP)", fixed);
+    }
+    // merge each extracted currency column into it
+    let mut remove = Vec::new();
+    for (ei, amount_col) in from {
+        let (mut filled, mut conflict) = (0, 0);
+        for i in 0..n {
+            let parsed = out[*ei].data.text_at(i).map(|s| s.to_string());
+            let have = out[ci].data.text_at(i).map(|s| s.to_string());
+            match (have, parsed) {
+                (None, Some(p)) => {
+                    out[ci].data.set_text(i, Some(p.clone()));
+                    issues[i].push(format!("Filled {cname}: {p}, as written with {amount_col}"));
+                    filled += 1;
+                }
+                (Some(h), Some(p)) if h != p => {
+                    issues[i].push(format!("Mismatch {cname}: {amount_col} is written in {p} but {cname} says {h}"));
+                    conflict += 1;
+                }
+                _ => {}
+            }
+        }
+        ctx.notes.push(format!(
+            "Column '{amount_col}': currencies written with the amounts were merged into the existing '{cname}' column ({filled} blank(s) filled, {conflict} row(s) where they disagree flagged as Mismatch)."
+        ));
+        if conflict > 0 {
+            ctx.warnings.push(format!("{table}: {conflict} row(s) where the currency written in {amount_col} differs from the {cname} column — flagged as Mismatch {cname}; check which one is right before converting amounts."));
+        }
+        // the earlier "mixes currencies" warning now points to the merged column
+        for w in ctx.warnings.iter_mut().filter(|w| w.starts_with(&format!("{table}.{amount_col} mixes currencies"))) {
+            *w = w.replace("now in a separate Currency column", &format!("in the {cname} column"));
+        }
+        remove.push(*ei);
+    }
+    remove.sort_unstable();
+    for ei in remove.into_iter().rev() {
+        out.remove(ei);
+    }
 }

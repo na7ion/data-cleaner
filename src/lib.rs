@@ -1422,3 +1422,13 @@ mod tests {
         assert!(!is_total_label("Office Supplies"));
     }
 }
+
+/// Developer aid: how the date parser reads a column of text values.
+#[doc(hidden)]
+pub fn debug_dates(values: &[String]) -> (usize, Vec<String>) {
+    let cells: Vec<Cell> = values.iter().map(|v| if v.is_empty() { Cell::Null } else { Cell::Text(v.clone()) }).collect();
+    match parse::resolve_dates(&cells, false) {
+        None => (0, vec!["<not treated as dates>".into()]),
+        Some(r) => (r.values.iter().flatten().count(), r.failed.iter().take(15).map(|&i| values[i].clone()).collect()),
+    }
+}

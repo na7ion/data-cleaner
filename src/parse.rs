@@ -195,6 +195,8 @@ pub(crate) fn column_uses_decimal_comma(texts: &[&str]) -> bool {
 pub(crate) enum UnitKind {
     Mass,
     Duration,
+    /// pieces, units, sacks… (a count: the unit is just removed)
+    Count,
 }
 
 pub(crate) struct UnitDef {
@@ -215,6 +217,7 @@ pub(crate) const UNITS: &[UnitDef] = &[
     UnitDef { names: &["h", "hr", "hrs", "hour", "hours"], kind: UnitKind::Duration, factor: 1.0, label: "hours" },
     UnitDef { names: &["d", "day", "days"], kind: UnitKind::Duration, factor: 24.0, label: "days" },
     UnitDef { names: &["wk", "wks", "week", "weeks"], kind: UnitKind::Duration, factor: 168.0, label: "weeks" },
+    UnitDef { names: &["pcs", "pc", "piece", "pieces", "unit", "units", "ea", "each", "item", "items", "sack", "sacks", "box", "boxes", "pack", "packs", "bag", "bags", "bottle", "bottles", "can", "cans", "set", "sets", "pair", "pairs", "roll", "rolls", "carton", "cartons", "case", "cases"], kind: UnitKind::Count, factor: 1.0, label: "units" },
 ];
 
 /// "12.5 kg" → (12.5 in kg, Mass, unit #0); "4h 30m" → (4.5 hours, Duration, h).
@@ -379,6 +382,12 @@ fn make_date(p: [u32; 3], first_len: usize, last_len: usize, order: Order) -> Op
     NaiveDate::from_ymd_opt(y, m, d)
 }
 
+/// Written like a date ("31/31/2024", "2024-99-45", "20241399") even if it can't exist.
+pub(crate) fn date_shaped(s: &str) -> bool {
+    let (d, _) = split_time(s);
+    numeric_parts(d).is_some() || (d.len() == 8 && d.chars().all(|c| c.is_ascii_digit()) && d.starts_with('2'))
+}
+
 pub(crate) struct DateResolution {
     pub values: Vec<Option<NaiveDateTime>>,
     /// non-blank cells that could not be read as a date
@@ -460,7 +469,10 @@ pub(crate) fn resolve_dates(cells: &[Cell], day_first: bool) -> Option<DateResol
                 },
                 None => NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
             };
-            let date = if has_letters {
+            let date = if shp == "99999999" {
+                // compact YYYYMMDD ("20240309")
+                NaiveDate::parse_from_str(d, "%Y%m%d").ok().filter(|x| year_ok(x.year()))
+            } else if has_letters {
                 NAMED_FORMATS
                     .iter()
                     .find_map(|f| NaiveDate::parse_from_str(d, f).ok())
@@ -585,6 +597,7 @@ mod tests {
         assert_eq!(v[5], d(2024, 9, 7));
         assert_eq!(v[6], d(2026, 1, 15)); // "/" shape proven month-first
         assert_eq!(v[7], d(2026, 2, 3));
+        assert_eq!(dates(&["20240309", "2024-03-10"], false)[0], d(2024, 3, 9));
     }
 
     #[test]
@@ -613,6 +626,20 @@ mod tests {
         assert_eq!(parse_number("EUR 1.234,56", false).unwrap().currency, Some("EUR"));
         assert_eq!(parse_number("₱1,200.00", false).unwrap().currency, Some("PHP"));
         assert_eq!(parse_number("1200", false).unwrap().currency, None);
+    }
+
+    #[test]
+    fn dataset_formats() {
+        let vals = ["20240309", "2024-03-09 14:22:00", "Mar 09, 2024", "31/31/2024", "13/05/2024", "05/13/2024", "05/06/2024", "2024-03-10"];
+        let cells: Vec<Cell> = vals.iter().map(|s| Cell::Text(s.to_string())).collect();
+        let r = resolve_dates(&cells, false).unwrap();
+        let got: Vec<Option<String>> = r.values.iter().map(|o| o.map(|d| d.format("%Y-%m-%d").to_string())).collect();
+        assert_eq!(got[0].as_deref(), Some("2024-03-09"), "{got:?}");
+        assert_eq!(got[1].as_deref(), Some("2024-03-09"), "{got:?}");
+        assert_eq!(got[2].as_deref(), Some("2024-03-09"), "{got:?}");
+        assert_eq!(got[3], None);
+        assert_eq!(got[4].as_deref(), Some("2024-05-13"));
+        assert_eq!(got[5].as_deref(), Some("2024-05-13"));
     }
 
     #[test]

@@ -175,8 +175,18 @@ fn words(k: &str) -> Vec<&str> {
 /// Does rare variant `v` look like an abbreviation / plural / typo / longer or
 /// shorter form of `t`? (Keys are already lower-case, punctuation removed.)
 fn fuzzy_rule(v: &str, t: &str) -> Option<&'static str> {
+    // "active" vs "inactive", "paid" vs "unpaid": opposites, never the same value
+    let negated = |a: &str, b: &str| ["in", "un", "non", "dis", "im", "ir", "il", "not"].iter().any(|p| b.strip_prefix(p).map(|r| r.trim_start_matches([' ', '-']) == a).unwrap_or(false));
+    if negated(v, t) || negated(t, v) {
+        return None;
+    }
     if singular(v) == singular(t) {
         return Some("singular / plural");
+    }
+    // "complete" / "completed", "cancel" / "cancelled"
+    let ed = |a: &str, b: &str| b.strip_prefix(a).map(|rest| matches!(rest, "d" | "ed" | "led")).unwrap_or(false);
+    if !v.contains(' ') && !t.contains(' ') && (ed(v, t) || ed(t, v)) {
+        return Some("word form (-ed)");
     }
     let vc = compact(v);
     let tc = compact(t);
@@ -215,8 +225,9 @@ fn fuzzy_rule(v: &str, t: &str) -> Option<&'static str> {
             (false, false) => "longer form",
         });
     }
-    // spelling slip — never for codes/IDs that contain digits
-    if !has_digit(&vc) && !has_digit(&tc) && vc.len() >= 6 && tc.len() >= 6 && levenshtein(&vc, &tc) <= 2 {
+    // spelling slip — never for codes/IDs with digits; short words allow one letter only
+    let max_edits = if vc.len().min(tc.len()) >= 9 { 2 } else { 1 };
+    if !has_digit(&vc) && !has_digit(&tc) && vc.len() >= 6 && tc.len() >= 6 && levenshtein(&vc, &tc) <= max_edits && vc.chars().next() == tc.chars().next() {
         return Some("typo");
     }
     None
@@ -253,7 +264,7 @@ pub(crate) struct Resolved {
 
 /// Rules that change meaning in some data sets: suggested unless confirmed.
 fn rule_is_semantic(r: &str) -> bool {
-    matches!(r, "shorter form" | "longer form")
+    matches!(r, "shorter form" | "longer form" | "word form (-ed)")
 }
 
 /// Resolve one family of values.
@@ -324,19 +335,33 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
                     continue;
                 }
                 // word-based rules are strong (2× rarer is enough); guesses need 5×
-                let hits: Vec<(usize, &'static str)> = (0..g)
-                    .filter(|&t| t != i && gcount[i] * 2 <= gcount[t] && rule[t].is_none())
-                    .filter_map(|t| fuzzy_rule(&keys[i], &keys[t]).map(|r| (t, r)))
-                    .filter(|(t, r)| matches!(*r, "singular / plural" | "shorter form (suffix words)" | "longer form (suffix words)" | "shorter form" | "longer form") || gcount[i] * 5 <= gcount[*t])
-                    .collect();
-                let targets: std::collections::HashSet<usize> = hits.iter().map(|(t, _)| full.find(*t)).collect();
-                if targets.len() == 1 {
-                    full.union(i, hits[0].0);
-                    if !rule_is_semantic(hits[0].1) {
-                        safe.union(i, hits[0].0);
-                    }
-                    rule[i] = Some(hits[0].1);
+                // rule matches toward values clearly more common (2×); if there are none,
+                // toward values about as common — those can only ever be suggested
+                let matches = |min_ratio: usize, full: &mut Uf| -> Option<(usize, &'static str)> {
+                    let all: Vec<(usize, &'static str)> = (0..g)
+                        .filter(|&t| t != i && gcount[i] * min_ratio <= gcount[t] && rule[t].is_none())
+                        .filter_map(|t| fuzzy_rule(&keys[i], &keys[t]).map(|r| (t, r)))
+                        .collect();
+                    let targets: std::collections::HashSet<usize> = all.iter().map(|(t, _)| full.find(*t)).collect();
+                    (targets.len() == 1).then(|| all[0])
+                };
+                let strict = matches(2, &mut full);
+                let loose = if strict.is_none() { matches(1, &mut full) } else { None };
+                let Some((t, r)) = strict.or(loose) else { continue };
+                if loose.is_some() {
+                    full.union(i, t); // suggestion only
+                    rule[i] = Some(r);
+                    continue;
                 }
+                // applied automatically only if the variant is clearly rarer: word-based rules 2×,
+                // guesses 5×; otherwise (e.g. "PENDNG" as common as "Pending") only suggested
+                let word_rule = matches!(r, "singular / plural" | "shorter form (suffix words)" | "longer form (suffix words)" | "shorter form" | "longer form" | "word form (-ed)");
+                let rare_enough = if word_rule { gcount[i] * 2 <= gcount[t] } else { gcount[i] * 5 <= gcount[t] };
+                full.union(i, t);
+                if rare_enough && !rule_is_semantic(r) {
+                    safe.union(i, t);
+                }
+                rule[i] = Some(r);
             }
         }
     }
@@ -718,6 +743,16 @@ mod tests {
         assert!(m.get("Partially Paid").is_none(), "qualifier words block merges");
         assert!(m.get("Not Started").is_none());
         assert_eq!(m.get("Partial"), Some(&Some("Partially Paid".into())));
+    }
+
+    #[test]
+    fn no_harmful_suggestions() {
+        for (a, b) in [("Inactive", "active"), ("Taguig", "Baguio"), ("GCash", "Cash"), ("Unpaid", "Paid"), ("Disabled", "Enabled")] {
+            let all = resolve_with(&[(a, 500), (b, 480)], true, false, &[]);
+            assert!(all.get(a).is_none() && all.get(b).is_none(), "{a} / {b} must stay separate: {all:?}");
+        }
+        let m = resolve_with(&[("Pending", 4500), ("PENDNG", 4600), ("Cancelled", 4400), ("cancel", 4500)], true, false, &[]);
+        assert!(m.get("Pending").is_some() || m.get("PENDNG").is_some(), "{m:?}");
     }
 
     #[test]
