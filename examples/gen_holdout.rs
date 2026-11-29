@@ -392,6 +392,96 @@ fn h7(o: &Out, rng: &mut Rng) -> Res {
     o.save("H7_contacts_dates_near_duplicates", wb, &truth, None)
 }
 
+// H8 -------------------------------------------------------------------------
+/// The failure patterns from the data-quality audit, written generically.
+fn h8(o: &Out, rng: &mut Rng) -> Res {
+    for (name, custom) in [("H8_audit_fixes", false), ("H8_audit_fixes_custom", true)] {
+        let mut rng2 = Rng(rng.0);
+        let rng = &mut rng2;
+        let mut wb = Workbook::new();
+        {
+            let ws = wb.add_worksheet();
+            ws.set_name("Products")?;
+            hdr(ws, 0, 0, &["Product_ID", "Product_Name", "Unit_Cost", "Reorder_Level", "Status"])?;
+            let mut r = 1u32;
+            for k in 0..8u32 {
+                let id = format!("PRD-{k:03}");
+                for (c, v) in [id.clone(), format!("Item {k}"), format!("{}", 50 + k * 10), "20".into(), "Active".into()].iter().enumerate() {
+                    if c == 2 || c == 3 { ws.write_number(r, c as u16, v.parse::<f64>()?)?; } else { ws.write_string(r, c as u16, v)?; }
+                }
+                r += 1;
+                if k == 2 || k == 5 {
+                    // a junk second version of the same product
+                    let (cost, lvl) = if k == 2 { (-150.0, -10.0) } else { (999999.0, 99999.0) };
+                    ws.write_string(r, 0, &id)?;
+                    ws.write_string(r, 1, &format!("Item {k}"))?;
+                    ws.write_number(r, 2, cost)?;
+                    ws.write_number(r, 3, lvl)?;
+                    ws.write_string(r, 4, "Unknown")?;
+                    r += 1;
+                }
+            }
+        }
+        {
+            let ws = wb.add_worksheet();
+            ws.set_name("Customers")?;
+            hdr(ws, 0, 0, &["Customer_ID", "Customer_Name", "City"])?;
+            let mut r = 1u32;
+            for k in 0..60u32 {
+                for (c, v) in [format!("CUS-{k:03}"), format!("Store {k}"), (*rng.pick(&["Cebu City", "Davao City", "Makati"])).to_string()].iter().enumerate() {
+                    ws.write_string(r, c as u16, v)?;
+                }
+                r += 1;
+                if k % 20 == 3 {
+                    ws.write_string(r, 0, &format!("CUS-{k:03}"))?;
+                    ws.write_string(r, 1, &format!("Store {k}"))?;
+                    ws.write_string(r, 2, "Iloilo City")?;
+                    r += 1;
+                }
+            }
+        }
+        let ws = wb.add_worksheet();
+        ws.set_name("Orders")?;
+        hdr(ws, 0, 0, &["Order_ID", "Order_Date", "Customer_ID", "Product_ID", "Channel", "Status", "Qty", "Unit_Price", "Currency", "Total"])?;
+        for k in 0..400u32 {
+            let r = k + 1;
+            let qty = match k { 10 | 11 | 12 => 99999.0, 20 | 21 => -3.0, _ => rng.int(1, 40) as f64 };
+            let price = (rng.int(100, 900) as f64) + 0.5;
+            let total = match k { 30 | 31 => 999999999.99, _ => ((qty * price) * 100.0).round() / 100.0 };
+            ws.write_string(r, 0, &if matches!(k, 40 | 41 | 42) { "N/A".to_string() } else { format!("ORD-{:05}", 10000 + k) })?;
+            ws.write_string(r, 1, &if k % 20 == 0 { format!("{:02}/{:02}/2025", rng.int(1, 12), rng.int(1, 12)) } else { format!("2025-{:02}-{:02}", rng.int(1, 12), rng.int(1, 28)) })?;
+            ws.write_string(r, 2, &format!("CUS-{:03}", rng.int(0, 59)))?;
+            ws.write_string(r, 3, &format!("PRD-{:03}", rng.int(0, 7)))?;
+            ws.write_string(r, 4, if k % 3 == 0 { "Instagram" } else if k % 3 == 1 { "IG" } else { "Walk-in" })?;
+            ws.write_string(r, 5, if k % 2 == 0 { "Shiped" } else { "Shipped" })?;
+            ws.write_number(r, 6, qty)?;
+            ws.write_number(r, 7, price)?;
+            ws.write_string(r, 8, *rng.pick(&["PHP", "php", "₱", "USD", "$"]))?;
+            ws.write_number(r, 9, total)?;
+        }
+        let truth = vec![
+            "Products: 8 product IDs; the 2 junk duplicates (cost -150 / 999999) go to Products_quarantine and the good rows stay".to_string(),
+            "Customers: 60 IDs, the 3 duplicated ones keep one row each; 3 rows quarantined".into(),
+            "Orders: qty 99999 (3), qty -3 (2) and total 999999999.99 (2) rows are quarantined with reasons".into(),
+            "Channel: IG -> Instagram (abbreviation more common than the full form); Status: Shiped -> Shipped (equally common typo)".into(),
+            "Order_ID 'N/A' (3 rows) flagged Missing Order_ID; currency php/₱/$ written as PHP/USD".into(),
+            if custom {
+                "custom rules: day_first dates converted and flagged; Total_PHP added (USD = 56); qty above 30 quarantined; PRODUCTION-READY".into()
+            } else {
+                "default rules: 20 unprovable dates left blank and flagged; NOT PRODUCTION-READY because PHP and USD are mixed with no rate".into()
+            },
+        ];
+        o.save(name, wb, &truth, None)?;
+        if custom {
+            std::fs::write(
+                o.root.join("truth").join(format!("{name}.ini")),
+                "[dates]\norder = day_first\n[rules]\nqty = >0..30\n[currency]\nbase = PHP\nUSD = 56\n",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Res {
     let root = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "holdout".into()));
     let o = Out { root };
@@ -403,5 +493,6 @@ fn main() -> Res {
     h5(&o, &mut rng)?;
     h6(&o, &mut rng)?;
     h7(&o, &mut rng)?;
+    h8(&o, &mut rng)?;
     Ok(())
 }

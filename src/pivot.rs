@@ -414,7 +414,7 @@ pub(crate) fn reconcile(tables: &[Table], ctx: &mut Ctx) {
             let mtext = m.clone().unwrap_or_else(|| meta.title.clone());
             // best fact table: has a date column, the measure, and most matching id columns
             let mut best: Option<(&Table, usize, usize, Vec<(usize, usize)>)> = None;
-            for f in tables.iter().filter(|t| t.role != Role::Report) {
+            for f in tables.iter().filter(|t| t.role != Role::Report && t.role != Role::Quarantine) {
                 let Some(date_c) = f.columns.iter().position(|c| c.data.is_date()) else { continue };
                 let Some(mcol) = measure_column(f, &mtext) else { continue };
                 let ids: Vec<(usize, usize)> = meta

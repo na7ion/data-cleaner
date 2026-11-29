@@ -22,6 +22,8 @@ mod pivot;
 mod quality;
 mod report;
 mod write;
+pub mod rules;
+pub use rules::DateOrder;
 
 use anyhow::{anyhow, Context, Result};
 use calamine::{open_workbook_auto, Data, Reader, Sheets};
@@ -90,6 +92,8 @@ pub struct Options {
     pub dedupe_on_key: bool,
     /// Also remove near-duplicates (same ID, 1–2 values different). Off: they are flagged for review.
     pub remove_near_duplicates: bool,
+    /// Master tables (Products, Customers) keep one row per ID; extra versions are quarantined.
+    pub enforce_unique_master_keys: bool,
     /// Remove rows that are exact copies of an earlier row (tables without a key).
     pub drop_duplicates: bool,
     /// Unify label variants: case, spacing, abbreviations, plurals, "Last, First".
@@ -103,8 +107,10 @@ pub struct Options {
     pub validate: bool,
     /// If >=95% of a column converts, convert it and list the rest as rejected.
     pub coerce_mostly_numeric: bool,
-    /// Ambiguous text dates like 03/04/2026 (no other evidence) are day-first.
-    pub day_first: bool,
+    /// How to read dates like 03/04/2026 that nothing in the column proves:
+    /// Auto leaves them blank and flagged; DayFirst / MonthFirst reads them that way.
+    /// A [dates] order in dataprep_rules.ini overrides this.
+    pub date_order: rules::DateOrder,
     /// Also write a CSV copy (opens in Excel).
     pub write_csv: bool,
     /// Also write one .xlsx workbook with every table plus Summary / Exceptions / Changes sheets.
@@ -123,13 +129,14 @@ impl Default for Options {
             drop_total_rows: true,
             dedupe_on_key: true,
             remove_near_duplicates: false,
+            enforce_unique_master_keys: true,
             drop_duplicates: false,
             standardize_categories: true,
             apply_suggested_merges: false,
             repair_from_reference: true,
             validate: true,
             coerce_mostly_numeric: true,
-            day_first: false,
+            date_order: rules::DateOrder::Auto,
             write_csv: true,
             write_excel: true,
             strict_privacy: false,
@@ -199,6 +206,10 @@ pub struct RunResult {
     pub modified_rows: usize,
     /// rows taken out (blank, total, duplicate…) — all in removed_rows.csv
     pub removed_rows: usize,
+    /// rows moved to *_quarantine tables (kept with reasons)
+    pub quarantined_rows: usize,
+    /// the clean tables passed the final validation stage
+    pub production_ready: bool,
     pub prompt: String,
     pub files: Vec<PathBuf>,
 }
@@ -259,8 +270,10 @@ pub(crate) struct Ctx {
     pub checks: Vec<QualityCheck>,
     pub reconciliation: Vec<(bool, String)>,
     pub relationships: Vec<String>,
-    /// (column or *, value key, replacement) from custom_mappings.csv
+    /// (column or *, value key, replacement) from custom_mappings.csv and [labels]
     pub custom: Vec<(String, String, String)>,
+    /// configurable rules (dataprep_rules.ini or defaults)
+    pub rules: rules::Rules,
     /// rows taken out (table or sheet, source row, reason, the row's values) → removed_rows.csv
     pub removed: Vec<(String, String, String, String)>,
     /// cell-level value changes → changes.csv (rollback)
@@ -294,6 +307,7 @@ impl Ctx {
             reconciliation: vec![],
             relationships: vec![],
             custom: vec![],
+            rules: rules::Rules::default(),
             removed: vec![],
             changes: vec![],
             colnames: vec![],
@@ -452,6 +466,8 @@ pub(crate) enum Role {
     Dimension,
     Report,
     Table,
+    /// rows moved out of a table for a reason (kept, never deleted)
+    Quarantine,
 }
 
 impl Role {
@@ -461,6 +477,7 @@ impl Role {
             Role::Dimension => "dimension table",
             Role::Report => "report sheet, unpivoted",
             Role::Table => "table",
+            Role::Quarantine => "quarantined rows (excluded from the model)",
         }
     }
 }
@@ -520,8 +537,8 @@ impl Severity {
 /// Findings start with their type: "Filled Category: …", "Orphan CustomerID: …".
 pub(crate) fn severity(s: &str) -> Severity {
     match s.split([' ', ':']).next().unwrap_or("") {
-        "Filled" | "Rescaled" | "Corrected" => Severity::Repair,
-        "Invalid" | "Orphan" => Severity::Error,
+        "Filled" | "Rescaled" | "Corrected" | "Blanked" | "Deduplicated" => Severity::Repair,
+        "Invalid" | "Orphan" | "Rule" | "Placeholder" | "Quarantined" => Severity::Error,
         _ => Severity::Warning,
     }
 }
@@ -553,6 +570,8 @@ pub(crate) struct Sheet {
     /// 0-based Excel row of grid[0]
     pub row0: usize,
     pub width: usize,
+    /// cells turned blank because they held a placeholder ("N/A", "TBD"): (row, col) → original text
+    pub blanked: HashMap<(usize, usize), String>,
 }
 
 impl Sheet {
@@ -578,7 +597,7 @@ fn open(path: &Path) -> Result<Workbook> {
 /// in a Region column it means North America.
 const PLACEHOLDERS: &[&str] = &[
     "n/a", "#n/a", "null", "nil", "none", "-", "--", "---", "?", "nan", "#value!", "#ref!",
-    "#div/0!", "#name?", "#num!", "#null!", "(blank)", "blank", "tbd", "n.a.", "not available",
+    "#div/0!", "#name?", "#num!", "#null!", "(blank)", "blank", "tbd", "tbc", "tba", "n.a.", "not available", "to be confirmed", "unknown", "unk", "not known", "n/k",
 ];
 
 fn clean_text(s: &str, opts: &Options) -> Cell {
@@ -645,10 +664,24 @@ fn load_sheet(wb: &mut Workbook, file: &Path, name: &str, opts: &Options) -> Res
         .map_err(|e| anyhow!("Could not read sheet '{name}': {e}"))?;
     let (r0, c0) = range.start().map(|(r, c)| (r as usize, c as usize)).unwrap_or((0, 0));
     let width = range.width();
+    let mut blanked = HashMap::new();
     let grid: Vec<Vec<Cell>> = range
         .rows()
-        .map(|row| {
-            let mut v: Vec<Cell> = row.iter().map(|d| data_to_cell(d, opts)).collect();
+        .enumerate()
+        .map(|(r, row)| {
+            let mut v: Vec<Cell> = row
+                .iter()
+                .enumerate()
+                .map(|(c, d)| {
+                    let cell = data_to_cell(d, opts);
+                    if let (Cell::Null, Data::String(s)) = (&cell, d) {
+                        if !s.trim().is_empty() {
+                            blanked.insert((r, c), s.trim().to_string());
+                        }
+                    }
+                    cell
+                })
+                .collect();
             v.resize(width, Cell::Null);
             v
         })
@@ -663,7 +696,7 @@ fn load_sheet(wb: &mut Workbook, file: &Path, name: &str, opts: &Options) -> Res
             Some((sr - r0, sc - c0, er - r0, ec - c0))
         })
         .collect();
-    Ok(Sheet { file: file.to_path_buf(), name: name.to_string(), grid, merges, row0: r0, width })
+    Ok(Sheet { file: file.to_path_buf(), name: name.to_string(), grid, merges, row0: r0, width, blanked })
 }
 
 // ---------------------------------------------------------------------------
@@ -794,6 +827,12 @@ fn sub_sheet(s: &Sheet, rows: std::ops::Range<usize>, cols: std::ops::Range<usiz
         merges,
         row0: s.row0 + rows.start,
         width: cols.len(),
+        blanked: s
+            .blanked
+            .iter()
+            .filter(|((r, c), _)| rows.contains(r) && cols.contains(c))
+            .map(|((r, c), v)| ((r - rows.start, c - cols.start), v.clone()))
+            .collect(),
     }
 }
 
@@ -985,6 +1024,8 @@ pub(crate) struct RawTable {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Cell>>,
     pub origin: Vec<String>,
+    /// per row: (column index, original placeholder text) for cells turned blank
+    pub blanked: Vec<Vec<(usize, String)>>,
 }
 
 fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
@@ -998,6 +1039,7 @@ fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
         ctx.applied("Title / banner rows above headers skipped", skipped);
     }
     let (mut empty, mut repeated, mut totals) = (0usize, 0usize, 0usize);
+    let mut raw_blanked: Vec<Vec<(usize, String)>> = Vec::new();
     let mut rows = Vec::new();
     let mut origin = Vec::new();
     for (i, row) in s.grid.iter().enumerate().skip(h.idx + 1) {
@@ -1033,6 +1075,7 @@ fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
         }
         rows.push(row.clone());
         origin.push(format!("{}!R{}", s.name, s.excel_row(i)));
+        raw_blanked.push((0..s.width).filter_map(|j| s.blanked.get(&(i, j)).map(|v| (j, v.clone()))).collect::<Vec<_>>());
     }
     if empty > 0 {
         ctx.notes.push(format!("Sheet {label}: removed {empty} blank row(s)."));
@@ -1079,7 +1122,9 @@ fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
         ctx.notes.push(format!("Sheet {label} has a header but no data rows — skipped."));
         return None;
     }
-    Some(RawTable { file: s.file.clone(), sheet: s.name.clone(), columns, rows, origin })
+    let pos: HashMap<usize, usize> = keep.iter().enumerate().map(|(k, &j)| (j, k)).collect();
+    let blanked = raw_blanked.into_iter().map(|v| v.into_iter().filter_map(|(j, t)| pos.get(&j).map(|&k| (k, t))).collect()).collect();
+    Some(RawTable { file: s.file.clone(), sheet: s.name.clone(), columns, rows, origin, blanked })
 }
 
 /// A name for stacked sheets: Jan_2025, Feb_2025, Mar_2025 → "Jan_to_Mar_2025";
@@ -1136,7 +1181,7 @@ fn build_tables(raws: Vec<RawTable>, ctx: &mut Ctx) -> Vec<Table> {
         }, &mut taken);
         if cluster.len() == 1 {
             let r = cluster.into_iter().next().unwrap();
-            out.push(convert::typed_table(name, sheets, r.columns, r.rows, r.origin, vec![], ctx));
+            out.push(convert::typed_table(name, sheets, r.columns, r.rows, r.origin, r.blanked, vec![], ctx));
             continue;
         }
         // stack
@@ -1158,10 +1203,12 @@ fn build_tables(raws: Vec<RawTable>, ctx: &mut Ctx) -> Vec<Table> {
         let mut origin = Vec::new();
         let mut src_sheet = Vec::new();
         let mut src_file = Vec::new();
+        let mut blanked_all: Vec<Vec<(usize, String)>> = Vec::new();
         for r in cluster {
             let map: Vec<usize> = r.columns.iter().map(|c| index[&ncol(c)]).collect();
             let fname = r.file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            for (row, o) in r.rows.into_iter().zip(r.origin) {
+            for ((row, o), b) in r.rows.into_iter().zip(r.origin).zip(r.blanked) {
+                blanked_all.push(b.into_iter().map(|(k, t)| (map[k], t)).collect());
                 let mut v = vec![Cell::Null; order.len()];
                 for (j, c) in row.into_iter().enumerate() {
                     v[map[j]] = c;
@@ -1176,7 +1223,7 @@ fn build_tables(raws: Vec<RawTable>, ctx: &mut Ctx) -> Vec<Table> {
         if multi_file {
             extra.push(("Source_File".to_string(), src_file));
         }
-        out.push(convert::typed_table(name, sheets, order, rows, origin, extra, ctx));
+        out.push(convert::typed_table(name, sheets, order, rows, origin, blanked_all, extra, ctx));
     }
     out
 }
@@ -1194,6 +1241,18 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     let mut ctx = Ctx::new(opts.clone());
     let custom_path = out_dir.join("custom_mappings.csv");
     ctx.custom = aliases::load_custom(&custom_path);
+    let (rules, problems) = rules::Rules::load(out_dir, sheets[0].file.parent());
+    if let Some(src) = &rules.source {
+        ctx.notes.push(format!("Loaded rules from {src}."));
+    }
+    for p in problems {
+        ctx.warnings.push(format!("dataprep_rules.ini: {p} — this line was ignored."));
+    }
+    if let Some(o) = rules.date_order {
+        ctx.opts.date_order = o;
+    }
+    ctx.custom.extend(rules.labels.iter().cloned());
+    ctx.rules = rules;
     if !ctx.custom.is_empty() {
         ctx.notes.push(format!("Loaded {} rule(s) from {}.", ctx.custom.len(), custom_path.display()));
     }
@@ -1265,6 +1324,7 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     // 3. keys, roles, duplicates, repairs, validation
     quality::detect_keys_and_roles(&mut tables, &mut ctx);
     quality::dedupe(&mut tables, &mut ctx);
+    quality::enforce_master_keys(&mut tables, &mut ctx);
     if opts.repair_from_reference {
         quality::repair_from_dimensions(&mut tables, &mut ctx);
         quality::fill_from_related_columns(&mut tables, &mut ctx);
@@ -1276,16 +1336,22 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
         quality::validate_contacts(&mut tables, &mut ctx);
         quality::validate_dates(&mut tables, &mut ctx);
     }
+    quality::flag_missing_required(&mut tables, &mut ctx);
+    quality::final_exact_dedupe(&mut tables, &mut ctx);
+    quality::split_quarantine(&mut tables, &mut ctx);
+    quality::convert_currencies(&mut tables, &mut ctx);
     quality::drop_blank_columns(&mut tables, &mut ctx);
     pivot::reconcile(&tables, &mut ctx);
     quality::final_checks(&tables, &mut ctx);
+    let production_ready = quality::production_check(&tables, &mut ctx);
 
     // every changed cell, with its old value and the reason
     let rule_of: HashMap<(&str, &str, &str), &str> = ctx.mappings.iter().map(|m| ((m.table.as_str(), m.column.as_str(), m.from.as_str()), m.rule.as_str())).collect();
     let mut changes = Vec::new();
     for t in tables.iter().filter(|t| t.role != Role::Report) {
+        let base = t.name.strip_suffix("_quarantine").filter(|_| t.role == Role::Quarantine).unwrap_or(&t.name).to_string();
         for c in &t.columns {
-            let Some(old) = snapshot.get(&(t.name.clone(), c.name.clone())) else { continue };
+            let Some(old) = snapshot.get(&(base.clone(), c.name.clone())) else { continue };
             for i in 0..t.rows() {
                 let Some(ov) = old.get(&t.origin[i]) else { continue };
                 let nv = c.data.display(i);
@@ -1352,8 +1418,11 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
         write::colnames(&ctx.colnames, &p)?;
         files.push(p);
     }
+    let p = out_dir.join("dataprep_rules_template.ini");
+    std::fs::write(&p, ctx.rules.template())?;
+    files.push(p);
     let p = out_dir.join("before_after_summary.csv");
-    write::summary_csv(&["Table", "Rows_In", "Removed", "Rows_Out", "Rows_Modified", "Rows_Flagged", "Notes"], &ba.tables, &p)?;
+    write::summary_csv(&["Table", "Rows_In", "Removed", "Quarantined", "Rows_Out", "Rows_Modified", "Rows_Flagged", "Notes"], &ba.tables, &p)?;
     files.push(p);
     if opts.write_excel {
         let stem = sheets[0].file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "data".into());
@@ -1379,6 +1448,8 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
         repaired_rows,
         modified_rows: ba.modified,
         removed_rows: ba.removed,
+        quarantined_rows: ba.quarantined,
+        production_ready,
         prompt,
         files,
     };

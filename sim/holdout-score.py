@@ -10,7 +10,7 @@ def check(name, what, ok, got=""):
 
 
 def tables(name):
-    return sorted(p.stem for p in (H / "output" / name).glob("*.csv") if p.stem not in ("value_mappings", "rejected_values", "dq_log", "removed_rows", "changes", "column_names", "before_after_summary"))
+    return sorted(p.stem for p in (H / "output" / name).glob("*.csv") if p.stem not in ("value_mappings", "rejected_values", "dq_log", "removed_rows", "changes", "column_names", "before_after_summary") and not p.stem.endswith("_quarantine"))
 
 
 def load(name, table):
@@ -40,7 +40,7 @@ eu = load(n, "EU_Ledger")
 check(n, "EU '1.234' = 1234 because the column proves decimal comma (total exact)", total(eu, "Betrag_EUR") == float(re.search(r"Betrag_EUR total = ([\d.]+)", t).group(1)), total(eu, "Betrag_EUR"))
 check(n, "EU amounts not flagged as ambiguous", not any("Ambiguous" in r.get("DQ_Issues", "") for r in eu))
 ev = load(n, "Events")
-check(n, "Event_Date converted to dates", all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", r["Event_Date"]) for r in ev))
+check(n, "unprovable dates are not guessed: left blank (no date order set)", all(r["Event_Date"] == "" for r in ev), [r["Event_Date"] for r in ev[:3]])
 check(n, "all 60 unprovable dates flagged Ambiguous", sum("Ambiguous Event_Date" in r.get("DQ_Issues", "") for r in ev) == 60, sum("Ambiguous" in r.get("DQ_Issues", "") for r in ev))
 
 # H2 / H3 ----------------------------------------------------------------------
@@ -94,6 +94,8 @@ check(n, "Amount total exact", total(big, "Amount") == float(re.search(r"Amount 
 check(n, f"finishes in under 60 s (took {secs:.1f} s)", secs < 60, secs)
 
 exec(open("/mnt/c/Users/IT Admin/Documents/Autism/holdout-score-extra.py").read())
+
+exec(open("/mnt/c/Users/IT Admin/Documents/Autism/holdout-score-h8.py").read())
 
 passed = sum(1 for x in results if x[2])
 cur = None

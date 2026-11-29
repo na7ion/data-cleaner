@@ -14,6 +14,11 @@ use crate::{Ctx, Mapping, Table};
 use std::collections::{BTreeMap, HashMap};
 
 /// Comparison key: lower-case, "&" = "and", punctuation and extra spaces removed.
+/// norm_key without spaces: the form custom mappings and rules match on.
+pub(crate) fn compact_key(s: &str) -> String {
+    compact(&norm_key(s))
+}
+
 pub(crate) fn norm_key(s: &str) -> String {
     let s = s.to_lowercase().replace('&', " and ");
     let mut out = String::with_capacity(s.len());
@@ -86,6 +91,8 @@ const KNOWN_ALIASES: &[(&str, &str)] = &[
     ("vl", "vacation leave"), ("vl", "vacation"), ("sl", "sick leave"), ("sl", "sick"),
     ("el", "emergency leave"), ("ml", "maternity leave"), ("pl", "paternity leave"),
     ("pd", "paid"), ("o s", "out of stock"), ("oos", "out of stock"), ("tbc", "to be confirmed"),
+    // units of measure
+    ("pcs", "piece"), ("pc", "piece"), ("pcs", "pieces"), ("pc", "pieces"), ("ea", "each"), ("kgs", "kg"),
 ];
 
 /// Values compared with spaces removed: "Fed Ex" = "FedEx", "E-mail" = "Email".
@@ -190,7 +197,9 @@ fn fuzzy_rule(v: &str, t: &str) -> Option<&'static str> {
     }
     let vc = compact(v);
     let tc = compact(t);
-    if vc.len() >= 3 && vc.len() < tc.len() && tc.starts_with(&vc) && !v.contains(' ') {
+    // prefix of the whole value ("Elec." → Electronics) or of its first word ("Partial" → Partially Paid)
+    let first_word = t.split(' ').next().unwrap_or(t);
+    if vc.len() >= 3 && !v.contains(' ') && ((vc.len() < tc.len() && !t.contains(' ') && tc.starts_with(&vc)) || (t.contains(' ') && vc.len() < first_word.len() && first_word.starts_with(&vc))) {
         return Some("abbreviation");
     }
     if (2..=4).contains(&vc.len()) && vc.chars().all(|c| c.is_alphabetic()) {
@@ -214,7 +223,8 @@ fn fuzzy_rule(v: &str, t: &str) -> Option<&'static str> {
     let (short, long, shorter) = if vw.len() < tw.len() { (&vw, &tw, true) } else { (&tw, &vw, false) };
     if !short.is_empty() && short.len() < long.len() && short.iter().all(|w| long.contains(w)) {
         let extra: Vec<&&str> = long.iter().filter(|w| !short.contains(w)).collect();
-        if extra.iter().any(|w| QUALIFIERS.contains(w)) {
+        // a one-letter piece is part of a name, not a word ("G-Cash" is GCash, not "Cash")
+        if extra.iter().any(|w| QUALIFIERS.contains(w) || w.chars().count() == 1) {
             return None;
         }
         let suffix = extra.iter().all(|w| SUFFIX_WORDS.contains(w));
@@ -264,7 +274,33 @@ pub(crate) struct Resolved {
 
 /// Rules that change meaning in some data sets: suggested unless confirmed.
 fn rule_is_semantic(r: &str) -> bool {
-    matches!(r, "shorter form" | "longer form" | "word form (-ed)")
+    matches!(r, "shorter form" | "longer form")
+}
+
+/// Written in proper case ("Pending", "Bank Transfer") or as a short acronym ("COD").
+fn is_proper_case(s: &str) -> bool {
+    let letters: Vec<char> = s.chars().filter(|c| c.is_alphabetic()).collect();
+    let upper = letters.iter().filter(|c| c.is_uppercase()).count();
+    (upper > 0 && upper < letters.len()) || (upper == letters.len() && letters.len() <= 4 && !letters.is_empty())
+}
+
+/// "manila" → "Manila", "central luzon" → "Central Luzon", "COMPLETED" → "Completed".
+fn title_case(s: &str) -> String {
+    s.split(' ')
+        .map(|w| {
+            if w.len() <= 4 && w.chars().all(|c| c.is_uppercase()) && w.chars().any(|c| c.is_alphabetic()) {
+                return w.to_string(); // acronym: COD, USD, NCR
+            }
+            let lw = w.to_lowercase();
+            if matches!(lw.as_str(), "of" | "and" | "the" | "for" | "in" | "on" | "at" | "to" | "de" | "del") { return lw; }
+            let mut c = lw.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Resolve one family of values.
@@ -328,6 +364,23 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
         // fuzzy: category-like columns only
         let categorical = g <= 100 && (g as f64) <= 0.3 * total as f64;
         if categorical {
+            // an abbreviation that is MORE common than its full form ("FB" vs "Facebook",
+            // "INV" vs "Invoice"): the full form becomes the standard value
+            for i in 0..g {
+                if rule[i].is_some() || compact(&keys[i]).chars().count() > 4 {
+                    continue;
+                }
+                // it must expand to exactly one value in the whole column ("Nego" could be
+                // Negotiation or Negotiating: no), and be clearly the more common spelling
+                let longs: Vec<usize> = (0..g).filter(|&t| t != i && fuzzy_rule(&keys[i], &keys[t]) == Some("abbreviation")).collect();
+                if longs.len() == 1 && gcount[longs[0]] * 3 <= gcount[i] * 2 && gcount[i] * 50 >= total {
+                    let t = longs[0];
+                    full.union(i, t);
+                    safe.union(i, t);
+                    rule[i] = Some("abbreviation");
+                    preferred[t] = true;
+                }
+            }
             let mut order: Vec<usize> = (0..g).collect();
             order.sort_by_key(|&i| gcount[i]);
             for i in order {
@@ -342,6 +395,15 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
                         .filter(|&t| t != i && gcount[i] * min_ratio <= gcount[t] && rule[t].is_none())
                         .filter_map(|t| fuzzy_rule(&keys[i], &keys[t]).map(|r| (t, r)))
                         .collect();
+                    // several candidates: the strongest kind of match decides (plural beats a prefix)
+                    let rank = |r: &str| match r {
+                        "singular / plural" => 0,
+                        "word form (-ed)" | "typo" => 1,
+                        "abbreviation" | "single-letter code" => 2,
+                        _ => 3,
+                    };
+                    let best = all.iter().map(|(_, r)| rank(r)).min()?;
+                    let all: Vec<(usize, &'static str)> = all.into_iter().filter(|(_, r)| rank(r) == best).collect();
                     let targets: std::collections::HashSet<usize> = all.iter().map(|(t, _)| full.find(*t)).collect();
                     (targets.len() == 1).then(|| all[0])
                 };
@@ -349,7 +411,18 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
                 let loose = if strict.is_none() { matches(1, &mut full) } else { None };
                 let Some((t, r)) = strict.or(loose) else { continue };
                 if loose.is_some() {
-                    full.union(i, t); // suggestion only
+                    // about as common as its match: spelling slips and word forms are still the
+                    // same value ("PENDNG"/"Pending", "cancel"/"Cancelled"); anything else is only suggested
+                    full.union(i, t);
+                    if matches!(r, "typo" | "word form (-ed)" | "abbreviation") {
+                        safe.union(i, t);
+                        // two equally common spellings: the longer one is usually the correct
+                        // word (a letter dropped: PENDNG / Pending, Shiped / Shipped)
+                        if r != "abbreviation" {
+                            let longer = if compact(&keys[i]).len() > compact(&keys[t]).len() { i } else { t };
+                            preferred[longer] = true;
+                        }
+                    }
                     rule[i] = Some(r);
                     continue;
                 }
@@ -372,7 +445,8 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
         for i in 0..g {
             let r = uf.find(i);
             let e = best.entry(r).or_insert(i);
-            if (has_master[i], preferred[i], gcount[i]) > (has_master[*e], preferred[*e], gcount[*e]) {
+            let proper = |g: usize| members[g].iter().any(|(o, _)| is_proper_case(o));
+            if (has_master[i], preferred[i], proper(i), gcount[i]) > (has_master[*e], preferred[*e], proper(*e), gcount[*e]) {
                 *e = i;
             }
         }
@@ -380,8 +454,20 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
     };
     let display = |gi: usize| -> &str {
         let mut m = members[gi].clone();
-        m.sort_by(|a, b| (fo.master.contains(b.0), b.1).cmp(&(fo.master.contains(a.0), a.1)).then(a.0.cmp(b.0)));
+        m.sort_by(|a, b| (fo.master.contains(b.0), is_proper_case(b.0), b.1).cmp(&(fo.master.contains(a.0), is_proper_case(a.0), a.1)).then(a.0.cmp(b.0)));
         m[0].0
+    };
+    // a category written only in lower (or long upper) case gets Title Case,
+    // when the rest of the column is written properly ("manila" → "Manila")
+    let proper_share = members.iter().filter(|m| m.iter().any(|(o, _)| is_proper_case(o))).count();
+    let categorical = g <= 100 && (g as f64) <= 0.3 * total as f64;
+    let tidy = |s: &str| -> String {
+        let words_only = s.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '-');
+        if fo.standardize && categorical && words_only && !is_proper_case(s) && proper_share >= 1 && !fo.master.contains(s) {
+            title_case(s)
+        } else {
+            s.to_string()
+        }
     };
     let best_full = pick(&mut full);
     let best_safe = pick(&mut safe);
@@ -411,15 +497,16 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
             if !fo.standardize {
                 continue;
             }
-            let target = display(canon);
+            let target_s = tidy(display(canon));
+            let target = target_s.as_str();
             if *orig != target {
                 let r = if i == canon { "case / spacing / punctuation" } else { rule[i].unwrap_or("case / spacing / punctuation") };
                 applied.insert(orig.to_string(), (Some(target.to_string()), r.to_string()));
             }
         }
         if !fo.apply_suggested && fo.standardize {
-            let now = display(canon).to_string();
-            let would = display(best_full[&full_root[i]]).to_string();
+            let now = tidy(display(canon));
+            let would = tidy(display(best_full[&full_root[i]]));
             if now != would && seen.insert(now.clone()) {
                 let r = rule[i].or_else(|| rule[canon]).unwrap_or("shorter / longer form");
                 suggested.push((now, would, r.to_string()));
@@ -747,12 +834,44 @@ mod tests {
 
     #[test]
     fn no_harmful_suggestions() {
+        let m = resolve_with(&[("GCash", 6251), ("G-Cash", 6217), ("Cash", 6418), ("cash", 6397)], true, false, &[]);
+        assert_eq!(m.get("G-Cash"), Some(&Some("GCash".into())));
+        assert_eq!(m.get("cash"), Some(&Some("Cash".into())));
+        assert!(m.get("GCash").is_none() && m.get("Cash").is_none(), "GCash is not Cash: {m:?}");
         for (a, b) in [("Inactive", "active"), ("Taguig", "Baguio"), ("GCash", "Cash"), ("Unpaid", "Paid"), ("Disabled", "Enabled")] {
             let all = resolve_with(&[(a, 500), (b, 480)], true, false, &[]);
-            assert!(all.get(a).is_none() && all.get(b).is_none(), "{a} / {b} must stay separate: {all:?}");
+            let merged = |x: &str, y: &str| all.get(x).and_then(|v| v.as_deref()).map(|v| v.eq_ignore_ascii_case(y)).unwrap_or(false);
+            assert!(!merged(a, b) && !merged(b, a), "{a} / {b} must stay separate: {all:?}");
         }
         let m = resolve_with(&[("Pending", 4500), ("PENDNG", 4600), ("Cancelled", 4400), ("cancel", 4500)], true, false, &[]);
         assert!(m.get("Pending").is_some() || m.get("PENDNG").is_some(), "{m:?}");
+    }
+
+    #[test]
+    fn audit_label_cases() {
+        // abbreviation more common than the full form
+        let m = resolve_with(&[("FB", 7062), ("Facebook", 3575), ("INV", 25100), ("Invoice", 12461)], false, false, &[]);
+        assert_eq!(m.get("FB"), Some(&Some("Facebook".into())));
+        // equally common spelling slips and word forms are applied, proper case wins
+        let m = resolve_with(&[("PENDNG", 4687), ("Pending", 4513), ("cancel", 4576), ("Cancelled", 4456), ("completed", 9036), ("COMPLETE", 4549), ("On Hold", 4595)], false, false, &[]);
+        assert_eq!(m.get("PENDNG"), Some(&Some("Pending".into())));
+        assert_eq!(m.get("cancel"), Some(&Some("Cancelled".into())));
+        assert_eq!(m.get("COMPLETE"), Some(&Some("Completed".into())));
+        assert_eq!(m.get("completed"), Some(&Some("Completed".into())));
+        // lower-case only labels get Title Case when the column is written properly
+        let m = resolve_with(&[("manila", 5236), ("Quezon City", 5000), ("Cebu City", 4900), ("central luzon", 4000)], false, false, &[]);
+        assert_eq!(m.get("manila"), Some(&Some("Manila".into())));
+        assert_eq!(m.get("central luzon"), Some(&Some("Central Luzon".into())));
+        assert_eq!(title_case("pay via COD"), "Pay Via COD");
+        // regressions found by the simulation
+        let m = resolve(&[("Negotiation", 78), ("Negotiating", 3), ("Nego", 4), ("NEGOTIATION", 1)]);
+        assert_eq!(m.get("Negotiating"), Some(&Some("Negotiation".into())));
+        assert_eq!(m.get("Nego"), Some(&Some("Negotiation".into())));
+        let m = resolve(&[("Meals", 90), ("Meal", 7), ("Meals & Entertainment", 8)]);
+        assert_eq!(m.get("Meal"), Some(&Some("Meals".into())), "Meal is the singular of Meals, not an abbreviation of Meals & Entertainment");
+        let m = resolve_with(&[("pcs", 16599), ("piece", 8232), ("unit", 8310)], false, false, &[]);
+        assert_eq!(m.get("pcs"), Some(&Some("piece".into())), "all-lowercase column stays lowercase");
+        assert!(m.get("unit").map(|v| v.as_deref() != Some("Piece")).unwrap_or(true), "unit is not assumed to be a piece");
     }
 
     #[test]

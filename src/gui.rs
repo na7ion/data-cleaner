@@ -277,10 +277,15 @@ impl eframe::App for App {
                                 ui.horizontal(|ui| {
                                     ui.label("Text dates like 03/04/2026 mean:");
                                     egui::ComboBox::from_id_salt("datefmt")
-                                        .selected_text(if self.opts.day_first { "4 March (day first)" } else { "March 4 (month first)" })
+                                        .selected_text(match self.opts.date_order {
+                                            dataprep::DateOrder::Auto => "Not sure (leave unprovable dates blank)",
+                                            dataprep::DateOrder::MonthFirst => "March 4 (month first)",
+                                            dataprep::DateOrder::DayFirst => "4 March (day first)",
+                                        })
                                         .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut self.opts.day_first, false, "March 4 (month first)");
-                                            ui.selectable_value(&mut self.opts.day_first, true, "4 March (day first)");
+                                            ui.selectable_value(&mut self.opts.date_order, dataprep::DateOrder::Auto, "Not sure (leave unprovable dates blank)");
+                                            ui.selectable_value(&mut self.opts.date_order, dataprep::DateOrder::MonthFirst, "March 4 (month first)");
+                                            ui.selectable_value(&mut self.opts.date_order, dataprep::DateOrder::DayFirst, "4 March (day first)");
                                         });
                                 });
                                 ui.end_row();
@@ -342,7 +347,12 @@ impl eframe::App for App {
                     for w in &res.warnings {
                         ui.colored_label(WARN, format!("⚠ {w}"));
                     }
-                    ui.label(RichText::new(format!("{} row(s) modified · {} removed · {} flagged · {} value(s) couldn't be converted", res.modified_rows, res.removed_rows, res.flagged_rows, res.rejected)).strong());
+                    if res.production_ready {
+                        ui.colored_label(OK, RichText::new("✔ PRODUCTION-READY: the clean tables passed the final validation").strong());
+                    } else {
+                        ui.colored_label(ERR, RichText::new("✖ NOT PRODUCTION-READY yet — see the blockers below").strong());
+                    }
+                    ui.label(RichText::new(format!("{} row(s) modified · {} removed · {} quarantined (kept in *_quarantine tables) · {} flagged · {} value(s) couldn't be converted", res.modified_rows, res.removed_rows, res.quarantined_rows, res.flagged_rows, res.rejected)).strong());
                     ui.add_space(4.0);
                     ui.label(RichText::new("Quality checks").strong());
                     for c in &res.checks {

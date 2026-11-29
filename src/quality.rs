@@ -58,6 +58,28 @@ pub(crate) fn detect_keys_and_roles(tables: &mut [Table], ctx: &mut Ctx) {
     for t in tables.iter_mut().filter(|t| t.role != Role::Report) {
         t.key = find_key(t);
     }
+    // a smaller table whose ID column a bigger table uses is a master even if its IDs
+    // repeat (raw_products: 10 IDs on 13 rows) — the duplicates are dealt with later
+    let cols: Vec<(usize, Vec<String>)> = tables.iter().map(|t| (t.rows(), t.columns.iter().map(|c| ncol(&c.name)).collect())).collect();
+    for ti in 0..tables.len() {
+        if tables[ti].role == Role::Report || tables[ti].key.is_some() {
+            continue;
+        }
+        let n = tables[ti].rows();
+        let found = (0..tables[ti].columns.len()).find(|&j| {
+            let c = &tables[ti].columns[j];
+            let cn = ncol(&c.name);
+            id_like_name(&c.name)
+                && matches!(c.data, ColumnData::Text(_) | ColumnData::Int(_))
+                && cols.iter().enumerate().any(|(oi, (rows, names))| oi != ti && *rows > n && names.contains(&cn) && tables[oi].role != Role::Report)
+                && {
+                    let vals: Vec<String> = (0..n).filter_map(|i| key_value(&c.data, i)).collect();
+                    let d = vals.iter().collect::<HashSet<_>>().len();
+                    vals.len() as f64 >= 0.9 * n as f64 && d as f64 >= 0.5 * vals.len() as f64
+                }
+        });
+        tables[ti].key = found;
+    }
     // dimension: its key column appears in another, larger table
     let info: Vec<(Option<String>, usize, Vec<String>, bool)> = tables
         .iter()
@@ -238,6 +260,107 @@ pub(crate) fn dedupe(tables: &mut [Table], ctx: &mut Ctx) {
     }
 }
 
+/// Filler numbers people type when the real value is unknown: 9999, 999999,
+/// 999999999.99, -9999.
+pub(crate) fn is_sentinel(v: f64) -> bool {
+    let a = v.abs();
+    let int = a.trunc();
+    let frac = ((a - int) * 100.0).round() as u64;
+    let s = format!("{}", int as u64);
+    s.len() >= 4 && s.chars().all(|c| c == '9') && (frac == 0 || frac == 99)
+}
+
+/// How suspicious a row looks (for choosing which duplicate to keep).
+fn badness(t: &Table, i: usize) -> usize {
+    let mut b = t.issues[i].iter().filter(|s| crate::severity(s) != crate::Severity::Repair).count() * 3;
+    for c in &t.columns {
+        if c.data.is_null(i) {
+            b += 1;
+        } else if let Some(v) = c.data.f64_at(i) {
+            if is_sentinel(v) || v < 0.0 {
+                b += 3;
+            }
+        } else if let Some(s) = c.data.text_at(i) {
+            if matches!(s.to_lowercase().as_str(), "unknown" | "n/a" | "tbd" | "test" | "dummy") {
+                b += 2;
+            }
+        }
+    }
+    b
+}
+
+/// A master table must have one row per ID: keep the most complete, least
+/// suspicious row and quarantine the others (removed_rows.csv keeps them).
+pub(crate) fn enforce_master_keys(tables: &mut [Table], ctx: &mut Ctx) {
+    if !ctx.opts.enforce_unique_master_keys {
+        return;
+    }
+    for t in tables.iter_mut().filter(|t| t.role == Role::Dimension) {
+        let Some(k) = t.key else { continue };
+        let n = t.rows();
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+        for i in 0..n {
+            if let Some(v) = key_value(&t.columns[k].data, i) {
+                groups.entry(v).or_default().push(i);
+            }
+        }
+        let mut keep = vec![true; n];
+        let mut moved = 0;
+        let kname = t.columns[k].name.clone();
+        let mut dup_groups: Vec<Vec<usize>> = groups.into_values().filter(|g| g.len() > 1).collect();
+        dup_groups.sort();
+        for g in dup_groups {
+            let best = *g.iter().min_by_key(|&&i| (badness(t, i), i)).unwrap();
+            let others: Vec<usize> = g.iter().copied().filter(|&i| i != best).collect();
+            let refs: Vec<String> = others.iter().map(|&i| t.origin[i].clone()).collect();
+            for &i in &others {
+                let b = t.origin[best].clone();
+                t.issues[i].retain(|s| !s.starts_with("Near-duplicate") && !s.starts_with("Duplicate"));
+                t.issues[i].push(format!("Quarantined {kname}: same {kname} as {b} in a master table — {b} was kept because it has fewer problems"));
+                moved += 1;
+            }
+            // the kept row no longer needs its own near-duplicate flag
+            t.issues[best].retain(|s| !s.starts_with("Near-duplicate") && !s.starts_with("Duplicate"));
+            t.issues[best].push(format!("Deduplicated {kname}: other version(s) {} moved to the quarantine table", refs.join(", ")));
+        }
+        let _ = &mut keep;
+        if moved > 0 {
+            ctx.notes.push(format!("Table '{}' is a master table: {moved} row(s) with a repeated {kname} go to the quarantine table so every {kname} appears once (the most complete row was kept).", t.name));
+            ctx.applied("Master-table rows with a repeated ID quarantined (one row per ID kept)", moved);
+        }
+    }
+}
+
+/// After all repairs, rows that have become exact copies (same ID and every value)
+/// are removed — duplicates can appear only once blanks are filled.
+pub(crate) fn final_exact_dedupe(tables: &mut [Table], ctx: &mut Ctx) {
+    for t in tables.iter_mut().filter(|t| t.role != Role::Report && t.key.is_some()) {
+        let n = t.rows();
+        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
+        let mut keep = vec![true; n];
+        let mut removed = 0;
+        for i in 0..n {
+            let sig: Vec<String> = t.columns.iter().filter(|c| !ncol(&c.name).starts_with("source")).map(|c| c.data.display(i)).collect();
+            match seen.get(&sig) {
+                Some(&f) => {
+                    keep[i] = false;
+                    removed += 1;
+                    ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("exact copy of {} (after cleaning)", t.origin[f]), row_values(t, i)));
+                }
+                None => {
+                    seen.insert(sig, i);
+                }
+            }
+        }
+        if removed > 0 {
+            // the surviving copy is no longer a duplicate of anything removed
+            t.retain_rows(&keep);
+            ctx.notes.push(format!("Table '{}': {removed} row(s) became exact copies once cleaned — removed (listed in removed_rows.csv).", t.name));
+            ctx.applied("Exact duplicate rows removed (identical after cleaning)", removed);
+        }
+    }
+}
+
 enum Master {
     Text(HashMap<String, Option<String>>, HashSet<String>),
     Num(HashMap<String, Option<f64>>),
@@ -259,9 +382,10 @@ pub(crate) fn repair_from_dimensions(tables: &mut [Table], ctx: &mut Ctx) {
     let mut dims = Vec::new();
     for t in tables.iter().filter(|t| t.role == Role::Dimension) {
       for k in [t.key, t.alt_key].into_iter().flatten() {
+        let live: Vec<usize> = (0..t.rows()).filter(|&i| !t.issues[i].iter().any(|s| s.starts_with("Quarantined"))).collect();
         let mut keys = HashSet::new();
         let mut attrs = Vec::new();
-        for i in 0..t.rows() {
+        for &i in &live {
             if let Some(v) = key_value(&t.columns[k].data, i) {
                 keys.insert(v);
             }
@@ -274,7 +398,7 @@ pub(crate) fn repair_from_dimensions(tables: &mut [Table], ctx: &mut Ctx) {
                 ColumnData::Text(_) => {
                     let mut map = HashMap::new();
                     let mut set = HashSet::new();
-                    for i in 0..t.rows() {
+                    for &i in &live {
                         if let Some(kv) = key_value(&t.columns[k].data, i) {
                             let v = c.data.text_at(i).map(|s| s.to_string());
                             if let Some(x) = &v {
@@ -287,7 +411,7 @@ pub(crate) fn repair_from_dimensions(tables: &mut [Table], ctx: &mut Ctx) {
                 }
                 d if d.is_numeric() => {
                     let mut map = HashMap::new();
-                    for i in 0..t.rows() {
+                    for &i in &live {
                         if let Some(kv) = key_value(&t.columns[k].data, i) {
                             map.entry(kv).or_insert(d.f64_at(i));
                         }
@@ -298,7 +422,7 @@ pub(crate) fn repair_from_dimensions(tables: &mut [Table], ctx: &mut Ctx) {
             };
             attrs.push((ncol(&c.name), c.name.clone(), m));
         }
-        let displays: Vec<String> = (0..t.rows()).filter_map(|i| t.columns[k].data.text_at(i).map(|s| s.to_string())).collect();
+        let displays: Vec<String> = live.iter().filter_map(|&i| t.columns[k].data.text_at(i).map(|s| s.to_string())).collect();
         dims.push(Dim { name: t.name.clone(), key_n: ncol(&t.columns[k].name), key_name: t.columns[k].name.clone(), keys, displays, attrs });
       }
     }
@@ -341,6 +465,20 @@ pub(crate) fn repair_from_dimensions(tables: &mut [Table], ctx: &mut Ctx) {
             let mut orphan_keys = HashSet::new();
             let mut filled: BTreeMap<String, usize> = BTreeMap::new();
             let mut fixed: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+            // a text column with the same name only counts as the same field if its values
+            // overlap with the master's (Orders.Status "Shipped" is not Products.Status "Active")
+            let same_field: HashSet<String> = d
+                .attrs
+                .iter()
+                .filter(|(an, _, m)| match m {
+                    Master::Text(_, set) => t.find(an).map(|cj| {
+                        let vals: HashSet<String> = (0..n).filter_map(|i| t.columns[cj].data.text_at(i).map(norm_key)).collect();
+                        vals.is_empty() || vals.iter().filter(|v| set.contains(*v)).count() * 2 >= vals.len()
+                    }).unwrap_or(false),
+                    Master::Num(_) => true,
+                })
+                .map(|(an, _, _)| an.clone())
+                .collect();
             for i in 0..n {
                 let Some(kv) = key_value(&t.columns[fk].data, i) else { continue };
                 if !d.keys.contains(&kv) {
@@ -350,6 +488,9 @@ pub(crate) fn repair_from_dimensions(tables: &mut [Table], ctx: &mut Ctx) {
                     continue;
                 }
                 for (an, aname, m) in &d.attrs {
+                    if !same_field.contains(an) {
+                        continue;
+                    }
                     let Some(cj) = t.find(an) else { continue };
                     match m {
                         Master::Text(map, set) => {
@@ -738,8 +879,10 @@ fn median(v: &mut [f64]) -> f64 {
     if v.is_empty() { 0.0 } else { v[v.len() / 2] }
 }
 
-/// Negative / zero quantities and prices, impossible discounts, extreme outliers.
+/// Business rules (dataprep_rules.ini [rules]), placeholder numbers
+/// ([sentinels]) and extreme outliers — for every numeric column.
 pub(crate) fn flag_invalid_and_outliers(tables: &mut [Table], ctx: &mut Ctx) {
+    let rules = ctx.rules.clone();
     for t in tables.iter_mut().filter(|t| t.role != Role::Report) {
         let n = t.rows();
         for j in 0..t.columns.len() {
@@ -750,42 +893,37 @@ pub(crate) fn flag_invalid_and_outliers(tables: &mut [Table], ctx: &mut Ctx) {
             let name = t.columns[j].name.clone();
             let is_qty = QTY.contains(&nm.as_str()) || role_matches("quantity", &nm);
             let is_price = PRICE.contains(&nm.as_str()) || role_matches("unitprice", &nm) || nm == "unitcost";
-            let is_disc = DISC.contains(&nm.as_str()) || role_matches("discount", &nm);
             let is_money = REV.contains(&nm.as_str()) || role_matches("revenue", &nm);
-            if !(is_qty || is_price || is_disc || is_money) {
-                continue;
-            }
-            let mut pos: Vec<f64> = (0..n).filter_map(|i| t.columns[j].data.f64_at(i)).filter(|v| *v > 0.0).collect();
+            let id_or_year = nm.ends_with("id") || nm.ends_with("no") || nm.ends_with("code") || nm.contains("year") || nm.contains("phone") || nm.contains("mobile");
+            let bound = rules.bound_for(&name).cloned();
+            let mut pos: Vec<f64> = (0..n).filter_map(|i| t.columns[j].data.f64_at(i)).filter(|v| *v > 0.0 && !rules.is_sentinel(*v)).collect();
             let med = median(&mut pos);
-            let (mut neg, mut zero, mut out, mut disc_bad) = (0, 0, 0, 0);
+            let (mut sentinel, mut broken, mut out) = (0, 0, 0);
             for i in 0..n {
                 let Some(v) = t.columns[j].data.f64_at(i) else { continue };
-                if is_disc {
-                    if !(0.0..=1.0).contains(&v) {
-                        t.issues[i].push(format!("Invalid {name}: {} is outside 0–100%", crate::fmt_float(v)));
-                        disc_bad += 1;
-                    }
+                if !id_or_year && rules.is_sentinel(v) {
+                    t.issues[i].push(format!("Placeholder {name}: {} looks like a filler value, not a real number", crate::fmt_float(v)));
+                    sentinel += 1;
                     continue;
                 }
-                if v < 0.0 && (is_qty || is_price) {
-                    t.issues[i].push(format!("Invalid {name}: negative ({})", crate::fmt_float(v)));
-                    neg += 1;
-                } else if v == 0.0 && (is_qty || is_price) {
-                    t.issues[i].push(format!("Invalid {name}: zero"));
-                    zero += 1;
-                } else if (is_qty || is_price) && med > 0.0 && v > 50.0 * med && v > 10.0 {
-                    t.issues[i].push(format!("Outlier {name}: {} is over 50× the median ({})", crate::fmt_float(v), crate::fmt_float(med)));
+                if let Some(why) = bound.as_ref().and_then(|b| b.check(v)) {
+                    t.issues[i].push(format!("Rule {name}: {} {why} (rule '{}')", crate::fmt_float(v), bound.as_ref().unwrap().pattern));
+                    broken += 1;
+                    continue;
+                }
+                // money columns are derived amounts: only flag the truly extreme
+                let factor = if is_money { 1000.0 } else { 50.0 };
+                if (is_qty || is_price || is_money) && med > 0.0 && v > factor * med && v > 10.0 {
+                    t.issues[i].push(format!("Outlier {name}: {} is over {}× the median ({})", crate::fmt_float(v), factor, crate::fmt_float(med)));
                     out += 1;
                 }
             }
-            let total = neg + zero + out + disc_bad;
-            if total > 0 {
-                let mut parts = Vec::new();
-                if neg > 0 { parts.push(format!("{neg} negative")); }
-                if zero > 0 { parts.push(format!("{zero} zero")); }
-                if out > 0 { parts.push(format!("{out} extreme outlier(s)")); }
-                if disc_bad > 0 { parts.push(format!("{disc_bad} outside 0–100%")); }
-                ctx.notes.push(format!("Table '{}', column '{name}': flagged {} in DQ_Issues (values kept).", t.name, parts.join(", ")));
+            let mut parts = Vec::new();
+            if sentinel > 0 { parts.push(format!("{sentinel} placeholder number(s)")); }
+            if broken > 0 { parts.push(format!("{broken} business-rule violation(s)")); }
+            if out > 0 { parts.push(format!("{out} extreme outlier(s)")); }
+            if !parts.is_empty() {
+                ctx.notes.push(format!("Table '{}', column '{name}': {}.", t.name, parts.join(", ")));
             }
         }
     }
@@ -850,7 +988,54 @@ fn valid_phone(s: &str) -> bool {
     let main = main.split(['x', '#']).next().unwrap_or("").replace("ext", "");
     let digits = main.chars().filter(|c| c.is_ascii_digit()).count();
     let plus_ok = main.trim().find('+').map(|p| p == 0).unwrap_or(true) && main.matches('+').count() <= 1;
-    (7..=15).contains(&digits) && plus_ok && main.chars().all(|c| c.is_ascii_digit() || " +()-./".contains(c))
+    let ds: Vec<char> = main.chars().filter(|c| c.is_ascii_digit()).collect();
+    let all_same = ds.windows(2).all(|w| w[0] == w[1]); // 00000000000, 9999999
+    (7..=15).contains(&digits) && plus_ok && !all_same && main.chars().all(|c| c.is_ascii_digit() || " +()-./".contains(c))
+}
+
+const COUNTRY_CODES: &[&str] = &["971", "966", "852", "880", "63", "65", "61", "91", "81", "86", "60", "62", "66", "84", "82", "44", "49", "33", "39", "34", "64", "27", "20", "55", "52", "1"];
+
+/// "+63 917 123 4567", "0917-123-4567", "(02) 8123-4567" → "+639171234567", "+63281234567".
+fn normalize_phones(d: &mut ColumnData) {
+    let n = d.len();
+    let compact = |s: &str| -> String {
+        let mut o = String::new();
+        for c in s.trim().chars() {
+            if c.is_ascii_digit() {
+                o.push(c);
+            } else if c == '+' && o.is_empty() {
+                o.push('+');
+            }
+        }
+        o
+    };
+    let mut codes: HashMap<&str, usize> = HashMap::new();
+    for i in 0..n {
+        if let Some(v) = d.text_at(i) {
+            let c = compact(v);
+            if let Some(rest) = c.strip_prefix('+') {
+                if let Some(cc) = COUNTRY_CODES.iter().find(|cc| rest.starts_with(*cc)) {
+                    *codes.entry(cc).or_default() += 1;
+                }
+            }
+        }
+    }
+    let cc = codes.into_iter().max_by_key(|(_, c)| *c).map(|(k, _)| k);
+    for i in 0..n {
+        let Some(v) = d.text_at(i).map(|s| s.to_string()) else { continue };
+        if v.chars().any(|c| c.is_alphabetic()) {
+            continue; // "call me": left for validation
+        }
+        let mut c = compact(&v);
+        if let Some(cc) = cc {
+            if c.starts_with('0') && !c.starts_with("00") && c.len() >= 8 {
+                c = format!("+{cc}{}", &c[1..]);
+            }
+        }
+        if c != v && !c.is_empty() {
+            d.set_text(i, Some(c));
+        }
+    }
 }
 
 /// Email and phone columns: flag values that can't be real addresses / numbers.
@@ -872,6 +1057,23 @@ pub(crate) fn validate_contacts(tables: &mut [Table], ctx: &mut Ctx) {
                 continue;
             }
             let name = t.columns[j].name.clone();
+            // one way of writing: emails in lower case, phones without spaces/dashes and
+            // with the country code most numbers in the column use (0917… → +63917…)
+            if t.columns[j].data.is_text() {
+                if is_email {
+                    for i in 0..n {
+                        if let Some(v) = t.columns[j].data.text_at(i).map(|s| s.to_string()) {
+                            let l = v.trim().to_lowercase();
+                            if l != v {
+                                t.columns[j].data.set_text(i, Some(l));
+                            }
+                        }
+                    }
+                } else {
+                    normalize_phones(&mut t.columns[j].data);
+                }
+            }
+            let vals: Vec<Option<String>> = (0..n).map(|i| if t.columns[j].data.is_null(i) { None } else { Some(t.columns[j].data.display(i)) }).collect();
             // most phone numbers in a column have the same number of digits
             let digits = |v: &str| v.chars().filter(|c| c.is_ascii_digit()).count();
             let mut lens: HashMap<usize, usize> = HashMap::new();
@@ -927,8 +1129,8 @@ pub(crate) fn validate_dates(tables: &mut [Table], ctx: &mut Ctx) {
                 let Some(d) = t.columns[j].data.date_at(i) else { continue };
                 let why = if matches!((d.format("%m-%d").to_string().as_str(), d.format("%Y").to_string().as_str()), ("01-01", "1900") | ("12-30", "1899") | ("12-31", "1899") | ("01-01", "1970") | ("12-31", "9999")) {
                     Some("looks like a placeholder date")
-                } else if !forward && d > today + chrono::Duration::days(366) {
-                    Some("is more than a year in the future")
+                } else if !forward && d > today {
+                    Some("is in the future")
                 } else if (d - median).num_days().abs() > 365 * 30 && !crate::report::looks_personal_name(&name) {
                     Some("is decades away from the rest of the column")
                 } else {
@@ -949,12 +1151,16 @@ pub(crate) fn validate_dates(tables: &mut [Table], ctx: &mut Ctx) {
 pub(crate) fn drop_blank_columns(tables: &mut [Table], ctx: &mut Ctx) {
     for t in tables.iter_mut() {
         let before = t.columns.len();
-        let dropped: Vec<String> = t.columns.iter().filter(|c| c.data.nonnull() == 0).map(|c| c.name.clone()).collect();
+        // only columns that were already empty in the source; a column emptied by
+        // cleaning (e.g. every date unprovable) stays, so its flags explain why
+        let had_data: HashSet<String> = t.before.iter().filter(|(_, v)| v.0 > 0).map(|(k, _)| k.clone()).collect();
+        let empty = |c: &crate::Column| c.data.nonnull() == 0 && !had_data.contains(&c.name);
+        let dropped: Vec<String> = t.columns.iter().filter(|c| empty(c)).map(|c| c.name.clone()).collect();
         if dropped.is_empty() {
             continue;
         }
         let key_name = t.key.map(|k| t.columns[k].name.clone());
-        t.columns.retain(|c| c.data.nonnull() > 0);
+        t.columns.retain(|c| !empty(c));
         t.key = key_name.and_then(|k| t.columns.iter().position(|c| c.name == k));
         ctx.notes.push(format!("Table '{}': removed {} completely blank column(s): {}.", t.name, before - t.columns.len(), dropped.join(", ")));
     }
@@ -972,7 +1178,7 @@ fn measure_like(name: &str) -> bool {
 /// Self-checks reported to the user and the prompt.
 pub(crate) fn final_checks(tables: &[Table], ctx: &mut Ctx) {
     let mut checks = Vec::new();
-    for t in tables.iter().filter(|t| t.role != Role::Report) {
+    for t in tables.iter().filter(|t| t.role != Role::Report && t.role != Role::Quarantine) {
         for c in &t.columns {
             if measure_like(&c.name) && c.data.is_text() {
                 checks.push(QualityCheck { ok: false, text: format!("{}.{} looks like a number column but is still text — Power BI can't sum it.", t.name, c.name) });
@@ -1005,4 +1211,192 @@ pub(crate) fn final_checks(tables: &[Table], ctx: &mut Ctx) {
         checks.push(QualityCheck { ok: *ok, text: format!("Reconciliation: {text}") });
     }
     ctx.checks = checks;
+}
+
+/// Move rows that must not reach the model into `<table>_quarantine`
+/// (placeholders, business-rule violations, duplicate master IDs — each switchable
+/// in dataprep_rules.ini). Nothing is deleted; every row keeps its reason.
+pub(crate) fn split_quarantine(tables: &mut Vec<Table>, ctx: &mut Ctx) {
+    let r = ctx.rules.clone();
+    let wanted = |s: &str| {
+        let k = s.split([' ', ':']).next().unwrap_or("");
+        (k == "Quarantined" && r.quarantine_master_duplicates)
+            || (k == "Placeholder" && r.quarantine_placeholders)
+            || (k == "Rule" && r.quarantine_rule_violations)
+            || (k == "Outlier" && r.quarantine_outliers)
+    };
+    let mut out = Vec::new();
+    for t in tables.iter_mut().filter(|t| t.role != Role::Report && t.role != Role::Quarantine) {
+        let n = t.rows();
+        let reasons: Vec<Option<String>> = (0..n)
+            .map(|i| {
+                let rs: Vec<&str> = t.issues[i].iter().filter(|s| wanted(s)).map(|s| s.as_str()).collect();
+                (!rs.is_empty()).then(|| rs.join("; "))
+            })
+            .collect();
+        let count = reasons.iter().flatten().count();
+        if count == 0 {
+            continue;
+        }
+        let mask: Vec<bool> = reasons.iter().map(|x| x.is_some()).collect();
+        let keep: Vec<bool> = mask.iter().map(|m| !m).collect();
+        let mut q = t.clone();
+        q.retain_rows(&mask);
+        q.columns.insert(0, crate::Column { name: "Quarantine_Reason".into(), data: ColumnData::Text(reasons.into_iter().flatten().map(Some).collect()) });
+        q.name = format!("{}_quarantine", t.name);
+        q.role = Role::Quarantine;
+        q.key = None;
+        q.alt_key = None;
+        q.pivot = None;
+        t.retain_rows(&keep);
+        ctx.notes.push(format!("Table '{}': {count} row(s) moved to '{}' with their reasons (placeholders, rule violations or duplicate master IDs) — kept, not deleted, and left out of the clean table.", t.name, q.name));
+        ctx.applied("Rows moved to quarantine tables (kept with reasons, excluded from the model)", count);
+        out.push(q);
+    }
+    tables.extend(out);
+}
+
+/// [currency] base + rates in dataprep_rules.ini: add `<amount>_<BASE>` columns so
+/// amounts in different currencies can be summed.
+pub(crate) fn convert_currencies(tables: &mut [Table], ctx: &mut Ctx) {
+    let Some(base) = ctx.rules.base_currency.clone() else { return };
+    let mut rates = ctx.rules.rates.clone();
+    rates.insert(base.clone(), 1.0);
+    for t in tables.iter_mut().filter(|t| t.role != Role::Report && t.role != Role::Quarantine) {
+        let Some(cc) = t.columns.iter().position(|c| matches!(ncol(&c.name).as_str(), "currency" | "curr" | "currencycode" | "ccy") && c.data.is_text()) else { continue };
+        let money: Vec<usize> = (0..t.columns.len())
+            .filter(|&j| {
+                let n = ncol(&t.columns[j].name);
+                t.columns[j].data.is_numeric() && (role_matches("revenue", &n) || role_matches("unitprice", &n) || n.contains("cost") || n.contains("amount"))
+            })
+            .collect();
+        let n = t.rows();
+        for j in money {
+            let name = t.columns[j].name.clone();
+            let mut missing = 0;
+            let vals: Vec<Option<f64>> = (0..n)
+                .map(|i| {
+                    let v = t.columns[j].data.f64_at(i)?;
+                    let cur = t.columns[cc].data.text_at(i)?.to_uppercase();
+                    match rates.get(&cur) {
+                        Some(r) => Some((v * r * 100.0).round() / 100.0),
+                        None => {
+                            missing += 1;
+                            None
+                        }
+                    }
+                })
+                .collect();
+            let newname = format!("{name}_{base}");
+            ctx.notes.push(format!("Table '{}': added {newname} — {name} converted to {base} with the rates in dataprep_rules.ini{}.", t.name, if missing > 0 { format!(" ({missing} row(s) have a currency without a rate and stay blank)") } else { String::new() }));
+            t.columns.push(crate::Column { name: newname, data: ColumnData::Float(vals) });
+        }
+    }
+}
+
+/// Last gate before export: is every clean table safe to load as-is?
+pub(crate) fn production_check(tables: &[Table], ctx: &mut Ctx) -> bool {
+    let mut blockers: Vec<String> = Vec::new();
+    let mut passes: Vec<String> = Vec::new();
+    for t in tables.iter().filter(|t| t.role != Role::Report && t.role != Role::Quarantine) {
+        if let Some(k) = t.key {
+            let vals: Vec<String> = (0..t.rows()).filter_map(|i| key_value(&t.columns[k].data, i)).collect();
+            let d = vals.iter().collect::<HashSet<_>>().len();
+            if t.role == Role::Dimension && d != vals.len() {
+                blockers.push(format!("{}.{} is a master key but has {} repeated value(s).", t.name, t.columns[k].name, vals.len() - d));
+            } else if t.role == Role::Dimension {
+                passes.push(format!("{}.{}: one row per ID", t.name, t.columns[k].name));
+            }
+        }
+        let bad = t.issues.iter().filter(|i| i.iter().any(|s| s.starts_with("Placeholder") || s.starts_with("Rule "))).count();
+        if bad > 0 {
+            blockers.push(format!("{}: {bad} row(s) with placeholder numbers or rule violations are still in the clean table (quarantine is switched off).", t.name));
+        }
+        for c in &t.columns {
+            let n = ncol(&c.name);
+            if c.data.is_text() && ["amount", "price", "quantity", "qty", "total", "revenue", "cost", "discount"].iter().any(|w| n.ends_with(w)) {
+                blockers.push(format!("{}.{} should hold numbers but is text.", t.name, c.name));
+            }
+            if c.data.is_text() && n.ends_with("date") {
+                blockers.push(format!("{}.{} should hold dates but is text.", t.name, c.name));
+            }
+        }
+        if let Some(cc) = t.columns.iter().position(|c| matches!(ncol(&c.name).as_str(), "currency" | "curr" | "currencycode" | "ccy")) {
+            let curs: HashSet<String> = (0..t.rows()).filter_map(|i| t.columns[cc].data.text_at(i).map(|s| s.to_uppercase())).collect();
+            let converted = t.columns.iter().any(|c| ctx.rules.base_currency.as_ref().map(|b| c.name.ends_with(&format!("_{b}"))).unwrap_or(false));
+            if curs.len() > 1 && !converted {
+                let mut l: Vec<String> = curs.into_iter().collect();
+                l.sort();
+                blockers.push(format!("{} mixes currencies ({}) with no exchange rate — amounts can't be added up. Add [currency] base and rates to dataprep_rules.ini, or report each currency separately.", t.name, l.join(", ")));
+            }
+        }
+    }
+    let ready = blockers.is_empty();
+    let mut checks = vec![crate::QualityCheck {
+        ok: ready,
+        text: if ready {
+            "PRODUCTION-READY: the clean tables pass the final validation (unique master keys, no placeholder numbers or rule violations, numeric measures, real dates, one currency or converted amounts).".into()
+        } else {
+            format!("NOT PRODUCTION-READY: {} blocker(s) must be resolved before loading into Power BI.", blockers.len())
+        },
+    }];
+    checks.extend(blockers.into_iter().map(|b| crate::QualityCheck { ok: false, text: format!("Blocker: {b}") }));
+    checks.extend(passes.into_iter().map(|p| crate::QualityCheck { ok: true, text: p }));
+    checks.extend(ctx.checks.drain(..));
+    ctx.checks = checks;
+    ready
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentinels() {
+        for v in [9999.0, 99999.0, 999999.0, 999999999.99, -9999.0] {
+            assert!(is_sentinel(v), "{v}");
+        }
+        for v in [999.0, 1999.0, 99.5, 12345.0, 0.0] {
+            assert!(!is_sentinel(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn emails_and_phones() {
+        assert!(valid_email("maria.santos@acme.ph"));
+        for bad in ["invalid-email", "miguel.dela cruz4@example.com", "maria@", "@acme.ph", "ana..cruz@acme.ph", "joy@acme"] {
+            assert!(!valid_email(bad), "{bad}");
+        }
+        assert!(valid_phone("+63 917 123 4567") && valid_phone("(02) 8123-4567") && valid_phone("0917-123-4567"));
+        for bad in ["12345", "call me", "00000000000", "++63 917 123 4567", "09XX1234567"] {
+            assert!(!valid_phone(bad), "{bad}");
+        }
+        let mut d = ColumnData::Text(vec![Some("+63 917 123 4567".into()), Some("0918-555-0101".into()), Some("(02) 8123-4567".into()), Some("call me".into()), Some("+63 919 000 1111".into())]);
+        normalize_phones(&mut d);
+        let got: Vec<String> = (0..5).map(|i| d.display(i)).collect();
+        assert_eq!(got, ["+639171234567", "+639185550101", "+63281234567", "call me", "+639190001111"]);
+    }
+}
+
+/// Blank IDs and dates in fact tables are problems for the model even when they
+/// were already blank in the source: flag them as Missing.
+pub(crate) fn flag_missing_required(tables: &mut [Table], ctx: &mut Ctx) {
+    for t in tables.iter_mut().filter(|t| t.role == Role::Fact) {
+        let mut cols: Vec<usize> = t.key.into_iter().collect();
+        cols.extend((0..t.columns.len()).filter(|&j| t.columns[j].data.is_date()));
+        for j in cols {
+            let name = t.columns[j].name.clone();
+            let mut n = 0;
+            for i in 0..t.rows() {
+                let flagged = t.issues[i].iter().any(|s| s.split(':').next().map(|k| k.ends_with(&format!(" {name}"))).unwrap_or(false));
+                if t.columns[j].data.is_null(i) && !flagged {
+                    t.issues[i].push(format!("Missing {name}: blank in the source"));
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                ctx.notes.push(format!("Table '{}': {n} row(s) have no {name} in the source — flagged as Missing.", t.name));
+            }
+        }
+    }
 }

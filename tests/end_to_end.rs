@@ -309,17 +309,19 @@ fn pilot_regression() -> R {
     }
     let fact = "Sales_Transactions";
     // 174 exact copies removed; 6 near-duplicates (same OrderID, 1–2 values different) kept and flagged
-    assert_eq!(res.tables.iter().find(|t| t.name == fact).unwrap().rows, 6006);
+    // and 1 order (quantity -3, revenue matching no valid quantity) is quarantined by the quantity rule
+    assert_eq!(res.tables.iter().find(|t| t.name == fact).unwrap().rows, 6005);
+    assert_eq!(res.tables.iter().find(|t| t.name == "Sales_Transactions_quarantine").map(|t| t.rows), Some(1));
     let csv = std::fs::read_to_string(out.join("Sales_Transactions.csv"))?;
     assert_eq!(csv.matches("Near-duplicate OrderID").count(), 6);
     let strict = Options { remove_near_duplicates: true, ..Options::default() };
     let res_strict = run(&refs, &strict, &PromptContext::default(), &out.join("strict"))?;
-    assert_eq!(res_strict.tables.iter().find(|t| t.name == fact).unwrap().rows, 6000, "option removes them");
+    assert_eq!(res_strict.tables.iter().find(|t| t.name == fact).unwrap().rows, 5999, "option removes them");
     assert_eq!(profile(&res, fact, "Region").distinct, 5);
     assert_eq!(profile(&res, fact, "Category").distinct, 5);
     assert_eq!(profile(&res, fact, "SalesRep").distinct, 8);
     assert_eq!(profile(&res, fact, "Channel").distinct, 4);
-    assert_eq!(profile(&res, fact, "OrderID").distinct, 6000);
+    assert_eq!(profile(&res, fact, "OrderID").distinct, 5999, "one order is in the quarantine table");
     assert_eq!(profile(&res, fact, "OrderDate").type_label, "Date: YYYY-MM-DD");
     assert_eq!(profile(&res, fact, "OrderDate").blanks, 0);
     assert_eq!(profile(&res, fact, "Revenue").type_label, "Decimal");

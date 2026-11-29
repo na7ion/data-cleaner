@@ -34,6 +34,12 @@ pub(crate) fn with_dq_column(t: &Table) -> Table {
         problems.push((!p.is_empty()).then(|| p.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")));
         repairs.push((!r.is_empty()).then(|| r.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")));
     }
+    // rows whose amounts must not be summed: outliers, duplicates, mismatches, rule problems
+    if t.role != crate::Role::Report && t.role != crate::Role::Quarantine {
+        let excluded = |s: &String| matches!(s.split([' ', ':']).next().unwrap_or(""), "Outlier" | "Near-duplicate" | "Duplicate" | "Placeholder" | "Rule" | "Quarantined" | "Mismatch" | "Unverified");
+        let ok: Vec<Option<bool>> = t.issues.iter().map(|i| Some(!i.iter().any(excluded))).collect();
+        out.columns.push(Column { name: "Valid_For_Aggregation".into(), data: ColumnData::Bool(ok) });
+    }
     out.columns.push(Column { name: "DQ_Status".into(), data: ColumnData::Text(status) });
     out.columns.push(Column { name: "DQ_Issues".into(), data: ColumnData::Text(problems) });
     out.columns.push(Column { name: "DQ_Repairs".into(), data: ColumnData::Text(repairs) });
@@ -206,7 +212,7 @@ pub(crate) fn excel(tables: &[Table], path: &Path, x: &ExcelExtras) -> Result<Ve
 
     // Summary first, so the workbook opens on the overview
     let name = sheet_name("Summary", &mut taken);
-    text_sheet(&mut wb, &name, &["Table / item", "Rows in", "Removed", "Rows out", "Rows modified", "Rows flagged", "Notes"], x.summary, &bold)?;
+    text_sheet(&mut wb, &name, &["Table / item", "Rows in", "Removed", "Quarantined", "Rows out", "Rows modified", "Rows flagged", "Notes"], x.summary, &bold)?;
     let name = sheet_name("Columns_Before_After", &mut taken);
     text_sheet(&mut wb, &name, &["Table", "Column", "Type after", "Filled before", "Filled after", "Distinct before", "Distinct after", "Cells changed", "Rows flagged"], x.columns, &bold)?;
 

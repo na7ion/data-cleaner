@@ -10,8 +10,12 @@ for f in "$H"/input/*.xlsx; do
   n=$(basename "$f" .xlsx)
   echo
   echo "################ $n"
+  mkdir -p "$H/output/$n"
+  [ -f "$H/truth/$n.ini" ] && cp "$H/truth/$n.ini" "$H/output/$n/dataprep_rules.ini"
+  md5sum "$f" | cut -d" " -f1 > "$H/output/$n/source_md5_before.txt"
   start=$(date +%s.%N)
   ./target/release/examples/clean "$f" "$H/output/$n" 2>&1 | head -40
   end=$(date +%s.%N)
   echo "seconds=$(echo "$end - $start" | bc)" | tee "$H/output/$n/time.txt"
+  md5sum "$f" | cut -d" " -f1 > "$H/output/$n/source_md5_after.txt"
 done

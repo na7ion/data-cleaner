@@ -93,3 +93,33 @@ In Power BI, click **Refresh**.
   To turn automatic label changes off entirely, untick *Standardize labels* under *More options*.
 - **Dates look wrong (month and day swapped)**: under *More options*, change *Text dates like 03/04/2026 mean*.
   Rows where the order had to be guessed are marked *Ambiguous* in DQ_Issues.
+
+## Rules you can change: `dataprep_rules.ini`
+Every run writes **`dataprep_rules_template.ini`** to the output folder. Copy it to
+**`dataprep_rules.ini`** (in the output folder, or next to your Excel file), edit it, and run again.
+
+| Section | What it controls | Example |
+|---|---|---|
+| `[dates]` | How to read dates like 03/04/2026 when nothing proves the order. `auto` (default) leaves them **blank and flagged**. | `order = day_first` |
+| `[rules]` | Allowed range per column (matched by name). Values outside are flagged as **Rule** violations and quarantined. | `quantity = >0..10000`, `discount = 0..1` |
+| `[sentinels]` | Filler numbers that mean "unknown" (all-9s like 999999 by default) | `values = -1, 12345` |
+| `[currency]` | Exchange rates. With a base and rates, converted columns like `unit_price_PHP` are added. | `base = PHP`, `USD = 56.50` |
+| `[quarantine]` | What goes to quarantine: placeholder numbers, rule violations, duplicate master IDs, outliers | `outliers = yes` |
+| `[labels]` | Standard labels for any column (`*` = all columns) | `order_status = PENDNG => Pending` |
+
+## Clean, flagged and quarantined rows
+- **Clean table** (`<Table>.parquet`): every row that can be used. Each row has `DQ_Status`
+  (Clean / Repaired / Warning / Error). Use **`Valid_For_Aggregation = TRUE`** in Power BI sums.
+- **Quarantine table** (`<Table>_quarantine.parquet`): rows taken out of the clean table, each
+  with its **`Quarantine_Reason`**: a placeholder number (999999), a business-rule violation, or a
+  second version of a master ID. They are **not deleted**. Review them; don't load them into the model.
+- **Removed rows** (`removed_rows.csv`): only blank rows, total rows and exact copies, each with its values.
+
+## Production-ready check
+The first quality check says either **PRODUCTION-READY** or **NOT PRODUCTION-READY**, followed by the
+blockers. The blockers are:
+- a master ID that still repeats
+- a placeholder number or rule violation still in a clean table
+- a measure column that is still text
+- a date column that is still text
+- currencies mixed with no exchange rate

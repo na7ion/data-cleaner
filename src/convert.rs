@@ -47,6 +47,7 @@ pub(crate) fn typed_table(
     columns: Vec<String>,
     rows: Vec<Vec<Cell>>,
     origin: Vec<String>,
+    blanked: Vec<Vec<(usize, String)>>,
     extra: Vec<(String, Vec<String>)>,
     ctx: &mut Ctx,
 ) -> Table {
@@ -58,6 +59,25 @@ pub(crate) fn typed_table(
         }
     }
     let mut issues = vec![Vec::new(); n];
+    // every placeholder turned blank is flagged and logged with its original text
+    let mut nblank = 0;
+    for (i, row) in blanked.iter().enumerate() {
+        for (k, raw) in row {
+            let col = &columns[*k];
+            let n = crate::ncol(col);
+            let important = n.ends_with("id") || n.ends_with("no") || ["date", "amount", "qty", "quantity", "price", "total", "revenue"].iter().any(|w| n.contains(w));
+            issues[i].push(if important {
+                format!("Missing {col}: was '{raw}' (a placeholder, not a value)")
+            } else {
+                format!("Blanked {col}: '{raw}' is a placeholder for a missing value")
+            });
+            ctx.changes.push(crate::Change { table: name.clone(), origin: origin[i].clone(), column: col.clone(), old: raw.clone(), new: String::new(), reason: "placeholder for a missing value".into() });
+            nblank += 1;
+        }
+    }
+    if nblank > 0 {
+        ctx.applied("Placeholders (N/A, TBD, null, unknown…) turned into blanks — each one flagged", nblank);
+    }
     let mut out = Vec::new();
     let mut taken: std::collections::HashSet<String> = columns.iter().map(|c| c.to_lowercase()).collect();
     let mut before: HashMap<String, (usize, usize)> = HashMap::new();
@@ -66,7 +86,19 @@ pub(crate) fn typed_table(
     for (cname, cells) in columns.into_iter().zip(cols_cells) {
         let filled = cells.iter().filter(|c| !c.is_null()).count();
         let distinct = cells.iter().filter(|c| !c.is_null()).map(|c| c.label()).collect::<std::collections::HashSet<_>>().len();
+        let raw: Vec<Option<String>> = cells.iter().map(|c| if let Cell::Text(s) = c { Some(s.clone()) } else { None }).collect();
         let conv = convert_column(&name, &cname, cells, &origin, &mut issues, ctx);
+        // log text that became a number / date / flag, so the audit trail covers every changed cell
+        if !conv.data.is_text() {
+            for (i, r) in raw.iter().enumerate() {
+                let Some(r) = r else { continue };
+                let now = conv.data.display(i);
+                if &now != r {
+                    let reason = issues[i].iter().find(|s| s.split(':').next().map(|k| k.ends_with(&format!(" {cname}"))).unwrap_or(false)).cloned().unwrap_or_else(|| format!("text converted to {}", conv.data.type_label()));
+                    ctx.changes.push(crate::Change { table: name.clone(), origin: origin[i].clone(), column: cname.clone(), old: r.clone(), new: now, reason });
+                }
+            }
+        }
         let final_name = match conv.rename {
             Some(r) if !taken.contains(&r.to_lowercase()) => {
                 taken.insert(r.to_lowercase());
@@ -138,7 +170,7 @@ pub(crate) fn convert_column(
 
     // ---- dates
     if nonnull_real > 0 {
-        if let Some(res) = parse::resolve_dates(&cells, ctx.opts.day_first) {
+        if let Some(mut res) = parse::resolve_dates(&cells, ctx.opts.date_order == crate::DateOrder::DayFirst) {
             let ok = res.values.iter().flatten().count();
             // impossible dates written like dates (31/31/2024) are invalid dates, not a sign of a text column
             let broken = res.failed.iter().filter(|&&i| matches!(&cells[i], Cell::Text(s) if parse::date_shaped(s))).count();
@@ -169,13 +201,27 @@ pub(crate) fn convert_column(
                         Some(Order::Dmy) => "day-first",
                         _ => "month-first",
                     };
-                    for &i in &res.ambiguous {
-                        issues[i].push(format!("Ambiguous {name}: day/month order assumed {ord}"));
+                    if ctx.opts.date_order == crate::DateOrder::Auto {
+                        // no locale set and nothing in the column proves the order: don't guess
+                        for &i in &res.ambiguous {
+                            let raw = cells[i].label();
+                            res.values[i] = None;
+                            issues[i].push(format!("Ambiguous {name}: '{raw}' could be day-first or month-first — left blank (set [dates] order in dataprep_rules.ini)"));
+                            ctx.changes.push(crate::Change { table: table.to_string(), origin: origin[i].clone(), column: name.to_string(), old: raw, new: String::new(), reason: "ambiguous date, no date order set".into() });
+                        }
+                        ctx.warnings.push(format!(
+                            "{table}.{name}: {} date(s) like 03/04/2026 can't be read without knowing whether your dates are day-first or month-first — left blank and flagged. Set [dates] order = day_first or month_first in dataprep_rules.ini.",
+                            res.ambiguous.len()
+                        ));
+                    } else {
+                        for &i in &res.ambiguous {
+                            issues[i].push(format!("Ambiguous {name}: read as {ord} (your date-order setting)"));
+                        }
+                        ctx.notes.push(format!(
+                            "Column '{name}': {} date(s) like 03/04/2026 had no evidence of day/month order; read as {ord} because of your date-order setting, and flagged.",
+                            res.ambiguous.len()
+                        ));
                     }
-                    ctx.notes.push(format!(
-                        "Column '{name}': {} date(s) like 03/04/2026 had no evidence of day/month order; read as {ord} and flagged in DQ_Issues.",
-                        res.ambiguous.len()
-                    ));
                 }
                 let has_time = res.values.iter().flatten().any(|d| d.time().num_seconds_from_midnight() != 0);
                 return plain(if has_time {
@@ -286,7 +332,6 @@ pub(crate) fn convert_column(
                 for &i in &big {
                     let v = vals[i].unwrap();
                     vals[i] = Some(v / 100.0);
-                    ctx.changes.push(crate::Change { table: table.to_string(), origin: origin[i].clone(), column: name.to_string(), old: crate::fmt_float(v), new: crate::fmt_float(v / 100.0), reason: "percent written as a whole number".into() });
                     issues[i].push(format!("Rescaled {name}: {} read as {}% → {}", crate::fmt_float(v), crate::fmt_float(v), crate::fmt_float(v / 100.0)));
                 }
                 ctx.notes.push(format!(
@@ -507,8 +552,8 @@ fn merge_currency_columns(table: &str, out: &mut Vec<Column>, origin: &[String],
     if fixed > 0 {
         ctx.applied("Currency values written as ISO codes (php, ₱ → PHP)", fixed);
     }
-    // merge each extracted currency column into it
-    let mut remove = Vec::new();
+    // merge each extracted currency column into it, and keep it as <amount>_currency_detected
+    let mut rename: Vec<(usize, String)> = Vec::new();
     for (ei, amount_col) in from {
         let (mut filled, mut conflict) = (0, 0);
         for i in 0..n {
@@ -535,12 +580,11 @@ fn merge_currency_columns(table: &str, out: &mut Vec<Column>, origin: &[String],
         }
         // the earlier "mixes currencies" warning now points to the merged column
         for w in ctx.warnings.iter_mut().filter(|w| w.starts_with(&format!("{table}.{amount_col} mixes currencies"))) {
-            *w = w.replace("now in a separate Currency column", &format!("in the {cname} column"));
+            *w = w.replace("now in a separate Currency column", &format!("in the {cname} column (what was written with each amount is kept in {amount_col}_currency_detected)"));
         }
-        remove.push(*ei);
+        rename.push((*ei, format!("{amount_col}_currency_detected")));
     }
-    remove.sort_unstable();
-    for ei in remove.into_iter().rev() {
-        out.remove(ei);
+    for (ei, nm) in rename {
+        out[ei].name = nm;
     }
 }
