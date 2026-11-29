@@ -382,7 +382,7 @@ impl eframe::App for App {
                     egui::CollapsingHeader::new(format!("Label changes to review ({})", res.mappings.len()))
                         .default_open(false)
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Every label DataPrep changed. If one is wrong, untick \"Standardize labels\" or fix it in Excel and run again.").weak());
+                            ui.label(RichText::new("Every label DataPrep changed. To teach it a synonym it can't guess (e.g. Hotel → Lodging), put a custom_mappings.csv with columns Column,From,To in the output folder and run again.").weak());
                             egui::ScrollArea::vertical().id_salt("maps").max_height(240.0).show(ui, |ui| {
                                 egui::Grid::new("maps_grid").striped(true).show(ui, |ui| {
                                     for h in ["Column", "Was", "Now", "Rows", "Rule"] {

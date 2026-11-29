@@ -54,7 +54,7 @@ fn mask_pattern(s: &str) -> String {
     out
 }
 
-fn name_tokens(name: &str) -> Vec<String> {
+pub(crate) fn name_tokens(name: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut prev_lower = false;
@@ -183,6 +183,7 @@ fn profile(c: &crate::Column, strict: bool, issue_kinds: &BTreeMap<String, usize
         ColumnData::Date(v) => {
             let vals: Vec<&NaiveDate> = v.iter().flatten().collect();
             let d = match (vals.iter().min(), vals.iter().max()) {
+                _ if looks_personal_name(&c.name) => "personal data — dates hidden".to_string(),
                 (Some(a), Some(b)) if strict => format!("spans {} to {}", a.format("%Y-%m"), b.format("%Y-%m")),
                 (Some(a), Some(b)) => format!("range {} to {}", a.format("%Y-%m-%d"), b.format("%Y-%m-%d")),
                 _ => "no values".into(),
@@ -192,6 +193,7 @@ fn profile(c: &crate::Column, strict: bool, issue_kinds: &BTreeMap<String, usize
         ColumnData::DateTime(v) => {
             let vals: Vec<&NaiveDateTime> = v.iter().flatten().collect();
             let d = match (vals.iter().min(), vals.iter().max()) {
+                _ if looks_personal_name(&c.name) => "personal data — dates hidden".to_string(),
                 (Some(a), Some(b)) if strict => format!("spans {} to {}", a.format("%Y-%m"), b.format("%Y-%m")),
                 (Some(a), Some(b)) => format!("range {} to {}", a.format("%Y-%m-%d %H:%M"), b.format("%Y-%m-%d %H:%M")),
                 _ => "no values".into(),

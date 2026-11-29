@@ -21,6 +21,8 @@ pub(crate) struct Num {
     pub percent: bool,
     /// used a decimal comma ("210,22")
     pub decimal_comma: bool,
+    /// currency written with the value ("USD 12", "$12", "₱12")
+    pub currency: Option<&'static str>,
 }
 
 fn groups_ok(int: &str, sep: char) -> bool {
@@ -82,16 +84,24 @@ pub(crate) fn parse_number(s: &str, dc_locale: bool) -> Option<Num> {
         neg = true;
         t = t[1..t.len() - 1].trim().to_string();
     }
+    let mut currency: Option<&'static str> = None;
+    for (sym, code) in [('$', "USD"), ('€', "EUR"), ('£', "GBP"), ('₱', "PHP"), ('¥', "JPY"), ('₹', "INR")] {
+        if t.contains(sym) {
+            currency = Some(code);
+        }
+    }
     for _ in 0..2 {
         let up = t.to_ascii_uppercase();
         let mut changed = false;
         for c in CURRENCY_CODES {
             if t.len() > 3 && up.starts_with(c) && !t.as_bytes()[3].is_ascii_alphabetic() {
+                currency = Some(c);
                 t = t[3..].trim().to_string();
                 changed = true;
                 break;
             }
             if t.len() > 3 && up.ends_with(c) && !t.as_bytes()[t.len() - 4].is_ascii_alphabetic() {
+                currency = Some(c);
                 t = t[..t.len() - 3].trim().to_string();
                 changed = true;
                 break;
@@ -136,7 +146,7 @@ pub(crate) fn parse_number(s: &str, dc_locale: bool) -> Option<Num> {
     if percent {
         v /= 100.0;
     }
-    v.is_finite().then_some(Num { value: v, percent, decimal_comma })
+    v.is_finite().then_some(Num { value: v, percent, decimal_comma, currency })
 }
 
 /// Does this column write decimals with a comma? (any "12,5" / "1.234,56"
@@ -154,6 +164,110 @@ pub(crate) fn column_uses_decimal_comma(texts: &[&str]) -> bool {
         }
     }
     dc > 0 && thousands_comma == 0
+}
+
+// ---------------------------------------------------------------------------
+// Numbers with units ("12.5 kg", "4h 30m", "270 mins", "3 days")
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum UnitKind {
+    Mass,
+    Duration,
+}
+
+pub(crate) struct UnitDef {
+    pub names: &'static [&'static str],
+    pub kind: UnitKind,
+    /// size in the base unit (kg, hours)
+    pub factor: f64,
+    pub label: &'static str,
+}
+
+pub(crate) const UNITS: &[UnitDef] = &[
+    UnitDef { names: &["kg", "kgs", "kilo", "kilos", "kilogram", "kilograms"], kind: UnitKind::Mass, factor: 1.0, label: "kg" },
+    UnitDef { names: &["g", "gr", "gram", "grams"], kind: UnitKind::Mass, factor: 0.001, label: "g" },
+    UnitDef { names: &["lb", "lbs", "pound", "pounds"], kind: UnitKind::Mass, factor: 0.45359237, label: "lb" },
+    UnitDef { names: &["t", "ton", "tons", "tonne", "tonnes"], kind: UnitKind::Mass, factor: 1000.0, label: "t" },
+    UnitDef { names: &["s", "sec", "secs", "second", "seconds"], kind: UnitKind::Duration, factor: 1.0 / 3600.0, label: "seconds" },
+    UnitDef { names: &["m", "min", "mins", "minute", "minutes"], kind: UnitKind::Duration, factor: 1.0 / 60.0, label: "minutes" },
+    UnitDef { names: &["h", "hr", "hrs", "hour", "hours"], kind: UnitKind::Duration, factor: 1.0, label: "hours" },
+    UnitDef { names: &["d", "day", "days"], kind: UnitKind::Duration, factor: 24.0, label: "days" },
+    UnitDef { names: &["wk", "wks", "week", "weeks"], kind: UnitKind::Duration, factor: 168.0, label: "weeks" },
+];
+
+/// "12.5 kg" → (12.5 in kg, Mass, unit #0); "4h 30m" → (4.5 hours, Duration, h).
+/// Returns the value in the base unit and the index of the first unit used.
+pub(crate) fn parse_with_unit(s: &str) -> Option<(f64, UnitKind, usize)> {
+    let lower = s.trim().to_lowercase();
+    let chars: Vec<char> = lower.chars().collect();
+    let mut i = 0;
+    let mut total = 0.0;
+    let mut kind = None;
+    let mut first_unit = None;
+    while i < chars.len() {
+        while i < chars.len() && chars[i] == ' ' {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = i;
+        while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == ',') {
+            i += 1;
+        }
+        if start == i {
+            return None;
+        }
+        let num: String = chars[start..i].iter().collect();
+        let (plain, _) = normalize_separators(&num, false)?;
+        let v: f64 = plain.parse().ok()?;
+        while i < chars.len() && chars[i] == ' ' {
+            i += 1;
+        }
+        let us = i;
+        while i < chars.len() && chars[i].is_alphabetic() {
+            i += 1;
+        }
+        let unit: String = chars[us..i].iter().collect();
+        if unit.is_empty() {
+            return None;
+        }
+        let idx = UNITS.iter().position(|u| u.names.contains(&unit.as_str()))?;
+        let u = &UNITS[idx];
+        if kind.map(|k| k != u.kind).unwrap_or(false) {
+            return None;
+        }
+        kind = Some(u.kind);
+        first_unit.get_or_insert(idx);
+        total += v * u.factor;
+        // allow "4h 30m" and "4 h, 30 m"
+        while i < chars.len() && (chars[i] == ' ' || chars[i] == ',' || chars[i] == '&') {
+            i += 1;
+        }
+    }
+    Some((total, kind?, first_unit?))
+}
+
+/// "8:30" or "8:30:15" as a duration → 8.5 hours
+pub(crate) fn parse_hmm(s: &str) -> Option<f64> {
+    let p: Vec<&str> = s.trim().split(':').collect();
+    if !(2..=3).contains(&p.len()) || p.iter().any(|x| x.is_empty() || !x.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    let h: f64 = p[0].parse().ok()?;
+    let m: f64 = p[1].parse().ok()?;
+    let sec: f64 = if p.len() == 3 { p[2].parse().ok()? } else { 0.0 };
+    (m < 60.0 && sec < 60.0).then_some(h + m / 60.0 + sec / 3600.0)
+}
+
+/// "8:05 AM", "17:12", "08:02" → (hour, minute)
+pub(crate) fn parse_clock(s: &str) -> Option<NaiveTime> {
+    let t = s.trim();
+    if !t.contains(':') {
+        return None;
+    }
+    parse_time(&t.to_uppercase())
 }
 
 // ---------------------------------------------------------------------------
@@ -459,6 +573,25 @@ mod tests {
         assert_eq!(r.ambiguous.len(), 2);
         assert_eq!(r.values[0].map(|x| x.date()), d(2026, 4, 3));
         assert_eq!(dates(&["1/5/24"], false)[0], d(2024, 1, 5));
+    }
+
+    #[test]
+    fn units_and_currency() {
+        let kg = |s: &str| parse_with_unit(s).map(|x| (x.0 * 1000.0).round() / 1000.0);
+        assert_eq!(kg("12.5 kg"), Some(12.5));
+        assert_eq!(kg("12,5 kg"), Some(12.5));
+        assert_eq!(kg("12.5kg"), Some(12.5));
+        assert_eq!(kg("4h 30m"), Some(4.5));
+        assert_eq!(kg("270 mins"), Some(4.5));
+        assert_eq!(kg("3 days"), Some(72.0));
+        assert_eq!(kg("8 hrs"), Some(8.0));
+        assert_eq!(parse_with_unit("Manila PH"), None);
+        assert_eq!(parse_with_unit("4 kg 3 h"), None);
+        assert_eq!(parse_hmm("8:30"), Some(8.5));
+        assert_eq!(parse_clock("5:12 pm").map(|t| t.format("%H:%M").to_string()), Some("17:12".into()));
+        assert_eq!(parse_number("EUR 1.234,56", false).unwrap().currency, Some("EUR"));
+        assert_eq!(parse_number("₱1,200.00", false).unwrap().currency, Some("PHP"));
+        assert_eq!(parse_number("1200", false).unwrap().currency, None);
     }
 
     #[test]

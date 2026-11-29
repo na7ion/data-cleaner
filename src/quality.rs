@@ -4,12 +4,20 @@ use crate::aliases::norm_key;
 use crate::{ncol, ColumnData, Ctx, Mapping, QualityCheck, Role, Table};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// Comparable key: case, spaces and punctuation ignored; numeric codes
+/// compared without leading zeros ("0101" = "101").
 fn key_value(d: &ColumnData, i: usize) -> Option<String> {
-    match d {
-        ColumnData::Text(v) => v[i].as_ref().map(|s| norm_key(s)),
-        ColumnData::Int(v) => v[i].map(|x| x.to_string()),
-        _ => None,
+    let raw = match d {
+        ColumnData::Text(v) => v[i].as_ref().map(|s| norm_key(s))?,
+        ColumnData::Int(v) => v[i].map(|x| x.to_string())?,
+        _ => return None,
+    };
+    let c: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit()) {
+        let t = c.trim_start_matches('0');
+        return Some(if t.is_empty() { "0".into() } else { t.to_string() });
     }
+    Some(c)
 }
 
 fn id_like_name(name: &str) -> bool {
@@ -82,6 +90,48 @@ pub(crate) fn detect_keys_and_roles(tables: &mut [Table], ctx: &mut Ctx) {
         };
     }
     let _ = ctx;
+    detect_alt_keys(tables);
+}
+
+/// A small table whose unique *name* column is what a bigger table uses
+/// (Weekly_Sales.Store → Stores.Store, Employees.Department → Departments.Department).
+fn detect_alt_keys(tables: &mut [Table]) {
+    let n = tables.len();
+    for ti in 0..n {
+        if tables[ti].role == Role::Report {
+            continue;
+        }
+        let rows = tables[ti].rows();
+        let mut found = None;
+        for (j, c) in tables[ti].columns.iter().enumerate() {
+            if Some(j) == tables[ti].key || !c.data.is_text() {
+                continue;
+            }
+            let vals: Vec<String> = (0..rows).filter_map(|i| key_value(&c.data, i)).collect();
+            let set: HashSet<&String> = vals.iter().collect();
+            if (vals.len() as f64) < 0.95 * rows as f64 || set.len() != vals.len() || rows < 2 {
+                continue;
+            }
+            let cn = ncol(&c.name);
+            let used = (0..n).any(|oi| {
+                let o = &tables[oi];
+                if oi == ti || o.role == Role::Report || o.rows() <= rows {
+                    return false;
+                }
+                let Some(fj) = o.find(&cn) else { return false };
+                let fv: Vec<String> = (0..o.rows()).filter_map(|i| key_value(&o.columns[fj].data, i)).collect();
+                !fv.is_empty() && fv.iter().filter(|v| set.contains(v)).count() as f64 >= 0.9 * fv.len() as f64
+            });
+            if used {
+                found = Some(j);
+                break;
+            }
+        }
+        if let Some(j) = found {
+            tables[ti].alt_key = Some(j);
+            tables[ti].role = Role::Dimension;
+        }
+    }
 }
 
 pub(crate) fn dedupe(tables: &mut [Table], ctx: &mut Ctx) {
@@ -147,11 +197,13 @@ pub(crate) fn repair_from_dimensions(tables: &mut [Table], ctx: &mut Ctx) {
         key_n: String,
         key_name: String,
         keys: HashSet<String>,
+        /// the master's own spellings of the key (for text keys like Carrier names)
+        displays: Vec<String>,
         attrs: Vec<(String, String, Master)>, // ncol, display name, master
     }
     let mut dims = Vec::new();
     for t in tables.iter().filter(|t| t.role == Role::Dimension) {
-        let Some(k) = t.key else { continue };
+      for k in [t.key, t.alt_key].into_iter().flatten() {
         let mut keys = HashSet::new();
         let mut attrs = Vec::new();
         for i in 0..t.rows() {
@@ -191,7 +243,9 @@ pub(crate) fn repair_from_dimensions(tables: &mut [Table], ctx: &mut Ctx) {
             };
             attrs.push((ncol(&c.name), c.name.clone(), m));
         }
-        dims.push(Dim { name: t.name.clone(), key_n: ncol(&t.columns[k].name), key_name: t.columns[k].name.clone(), keys, attrs });
+        let displays: Vec<String> = (0..t.rows()).filter_map(|i| t.columns[k].data.text_at(i).map(|s| s.to_string())).collect();
+        dims.push(Dim { name: t.name.clone(), key_n: ncol(&t.columns[k].name), key_name: t.columns[k].name.clone(), keys, displays, attrs });
+      }
     }
 
     for t in tables.iter_mut().filter(|t| t.role != Role::Report) {
@@ -201,6 +255,33 @@ pub(crate) fn repair_from_dimensions(tables: &mut [Table], ctx: &mut Ctx) {
             }
             let Some(fk) = t.find(&d.key_n) else { continue };
             let n = t.rows();
+            // text keys not in the master: match them to a master spelling first ("2Go" → "2GO Logistics")
+            if t.columns[fk].data.is_text() && !d.displays.is_empty() {
+                let mut fixes: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+                for i in 0..n {
+                    let Some(v) = t.columns[fk].data.text_at(i) else { continue };
+                    if d.keys.contains(&key_value(&t.columns[fk].data, i).unwrap_or_default()) || fixes.contains_key(v) {
+                        continue;
+                    }
+                    if let Some(m) = crate::aliases::match_to_master(v, &d.displays) {
+                        fixes.insert(v.to_string(), m);
+                    }
+                }
+                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                for i in 0..n {
+                    let Some(v) = t.columns[fk].data.text_at(i).map(|s| s.to_string()) else { continue };
+                    if let Some((m, _)) = fixes.get(&v) {
+                        t.columns[fk].data.set_text(i, Some(m.clone()));
+                        t.issues[i].push(format!("Corrected {}: '{v}' → '{m}' (master list in {})", d.key_name, d.name));
+                        *counts.entry(v).or_default() += 1;
+                    }
+                }
+                for (from, rows) in counts {
+                    let (to, rule) = &fixes[&from];
+                    ctx.mappings.push(Mapping { table: t.name.clone(), column: t.columns[fk].name.clone(), from, to: to.clone(), rows, rule: format!("master list in {} ({rule})", d.name) });
+                    ctx.applied(&format!("{} values matched to the {} master list", t.columns[fk].name, d.name), rows);
+                }
+            }
             let mut orphans = 0;
             let mut orphan_keys = HashSet::new();
             let mut filled: BTreeMap<String, usize> = BTreeMap::new();
@@ -618,6 +699,45 @@ pub(crate) fn flag_invalid_and_outliers(tables: &mut [Table], ctx: &mut Ctx) {
     }
 }
 
+const START_WORDS: &[&str] = &[
+    "created", "create", "opened", "open", "start", "started", "ship", "shipped", "invoice", "order",
+    "hire", "hired", "issue", "issued", "booking", "booked", "request", "requested", "posting",
+    "submitted", "received", "join", "joined", "enrolled",
+];
+const END_WORDS: &[&str] = &[
+    "close", "closed", "closing", "end", "ended", "delivered", "delivery", "due", "paid", "payment",
+    "resolved", "completed", "completion", "finish", "finished", "returned", "approved", "expiry",
+    "expiration", "separation", "resigned",
+];
+
+/// End dates before start dates (Expected_Close < Created, Delivered < Ship_Date).
+pub(crate) fn check_date_order(tables: &mut [Table], ctx: &mut Ctx) {
+    for t in tables.iter_mut().filter(|t| t.role != Role::Report) {
+        let dates: Vec<usize> = (0..t.columns.len()).filter(|&j| t.columns[j].data.is_date()).collect();
+        let kind = |j: usize, list: &[&str]| crate::report::name_tokens(&t.columns[j].name).iter().any(|w| list.contains(&w.as_str()));
+        let starts: Vec<usize> = dates.iter().copied().filter(|&j| kind(j, START_WORDS) && !kind(j, END_WORDS)).collect();
+        let ends: Vec<usize> = dates.iter().copied().filter(|&j| kind(j, END_WORDS)).collect();
+        for &s in &starts {
+            for &e in &ends {
+                if s == e {
+                    continue;
+                }
+                let n = t.rows();
+                let pairs: Vec<usize> = (0..n).filter(|&i| t.columns[s].data.date_at(i).is_some() && t.columns[e].data.date_at(i).is_some()).collect();
+                let bad: Vec<usize> = pairs.iter().copied().filter(|&i| t.columns[e].data.date_at(i) < t.columns[s].data.date_at(i)).collect();
+                if bad.is_empty() || pairs.len() < 10 || bad.len() as f64 > 0.2 * pairs.len() as f64 {
+                    continue; // none, too few, or the columns don't mean start/end
+                }
+                let (sn, en) = (t.columns[s].name.clone(), t.columns[e].name.clone());
+                for &i in &bad {
+                    t.issues[i].push(format!("Date order: {en} is before {sn}"));
+                }
+                ctx.notes.push(format!("Table '{}': {} row(s) have {en} before {sn} — flagged in DQ_Issues.", t.name, bad.len()));
+            }
+        }
+    }
+}
+
 pub(crate) fn drop_blank_columns(tables: &mut [Table], ctx: &mut Ctx) {
     for t in tables.iter_mut() {
         let before = t.columns.len();
@@ -669,6 +789,9 @@ pub(crate) fn final_checks(tables: &[Table], ctx: &mut Ctx) {
         if measures_ok && t.columns.iter().any(|c| measure_like(&c.name)) {
             checks.push(QualityCheck { ok: true, text: format!("{}: all amount/quantity columns are numeric.", t.name) });
         }
+    }
+    for w in &ctx.warnings {
+        checks.push(QualityCheck { ok: false, text: w.clone() });
     }
     for (ok, text) in &ctx.reconciliation {
         checks.push(QualityCheck { ok: *ok, text: format!("Reconciliation: {text}") });

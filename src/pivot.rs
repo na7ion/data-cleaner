@@ -75,9 +75,12 @@ pub(crate) fn parse_period(s: &str) -> Option<Period> {
     if tokens.is_empty() || tokens.len() > 3 {
         return None;
     }
+    let has_mq = tokens.iter().any(|t| month_of(t).is_some() || (t.len() == 2 && t.starts_with('q')));
     let mut p = Period::default();
     for t in tokens {
-        if t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()) {
+        if t.len() == 2 && has_mq && p.year.is_none() && t.chars().all(|c| c.is_ascii_digit()) {
+            p.year = Some(2000 + t.parse::<i32>().ok()?); // "Jan-25"
+        } else if t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()) {
             let y: i32 = t.parse().ok()?;
             if !(1900..=2200).contains(&y) || p.year.is_some() {
                 return None;
@@ -186,6 +189,14 @@ pub(crate) fn detect(s: &Sheet, h: &Header) -> Option<PivotSheet> {
     Some(PivotSheet { title, id_cols, value_cols, total_cols })
 }
 
+/// Statement lines computed from the others.
+fn is_computed_label(s: &str) -> bool {
+    let k = norm_key(s);
+    ["net change", "net increase", "net decrease", "net cash flow", "opening balance", "closing balance", "beginning balance", "ending balance", "opening cash", "closing cash", "cash at beginning", "cash at end", "cash beginning", "cash ending"]
+        .iter()
+        .any(|p| k.starts_with(p))
+}
+
 pub(crate) fn unpivot(s: &Sheet, h: &Header, p: &PivotSheet, ctx: &mut Ctx) -> Option<Table> {
     let mut taken = HashSet::new();
     let id_names: Vec<String> = p
@@ -213,7 +224,9 @@ pub(crate) fn unpivot(s: &Sheet, h: &Header, p: &PivotSheet, ctx: &mut Ctx) -> O
     let mut value_out = Vec::new();
     let mut origin = Vec::new();
     let mut last: Vec<Option<String>> = vec![None; id_names.len()];
-    let (mut subtotal, mut notes_rows, mut filled) = (0usize, 0usize, 0usize);
+    let (mut subtotal, mut notes_rows, mut filled, mut computed) = (0usize, 0usize, 0usize, 0usize);
+    let mut section: Option<String> = None;
+    let mut section_out: Vec<Option<String>> = Vec::new();
 
     for (i, row) in s.grid.iter().enumerate().skip(h.idx + 1) {
         let mut ids: Vec<Option<String>> = p.id_cols.iter().map(|&j| if row[j].is_null() { None } else { Some(row[j].label()) }).collect();
@@ -226,8 +239,17 @@ pub(crate) fn unpivot(s: &Sheet, h: &Header, p: &PivotSheet, ctx: &mut Ctx) -> O
             subtotal += 1;
             continue;
         }
+        if ids.iter().flatten().any(|x| is_computed_label(x)) {
+            computed += 1; // "Net Change in Cash", "Closing Balance": derived from other lines
+            continue;
+        }
         if !any_val {
-            notes_rows += 1; // footer notes
+            // a label with no numbers: a section heading (if rows follow) or a footer note
+            let labels: Vec<&String> = ids.iter().flatten().collect();
+            if labels.len() == 1 {
+                section = Some(labels[0].clone());
+            }
+            notes_rows += 1;
             continue;
         }
         let k = ids.len();
@@ -248,6 +270,7 @@ pub(crate) fn unpivot(s: &Sheet, h: &Header, p: &PivotSheet, ctx: &mut Ctx) -> O
                 ids_out[x].push(id.clone());
             }
             measure_out.push(m.clone());
+            section_out.push(section.clone());
             period_out.push(Some(per.text()));
             start_out.push(per.start());
             value_out.push(Some(v));
@@ -269,8 +292,18 @@ pub(crate) fn unpivot(s: &Sheet, h: &Header, p: &PivotSheet, ctx: &mut Ctx) -> O
     if !p.total_cols.is_empty() {
         ctx.notes.push(format!("Sheet {label}: dropped {} total column(s).", p.total_cols.len()));
     }
-    if notes_rows > 0 {
-        ctx.notes.push(format!("Sheet {label}: dropped {notes_rows} footer/note row(s)."));
+    let sections: HashSet<&String> = section_out.iter().flatten().collect();
+    let nsec = sections.len();
+    if nsec > 0 {
+        ctx.notes.push(format!("Sheet {label}: kept {nsec} section heading(s) (e.g. Operating Activities) as a Section column."));
+        ctx.applied("Section headings in reports kept as a Section column", nsec);
+    }
+    if notes_rows > nsec {
+        ctx.notes.push(format!("Sheet {label}: dropped {} footer/note row(s).", notes_rows - nsec));
+    }
+    if computed > 0 {
+        ctx.notes.push(format!("Sheet {label}: dropped {computed} computed line(s) such as \"Net Change in Cash\" / opening or closing balances — they are derived from the other lines and would double-count."));
+        ctx.applied("Computed lines in statements dropped (net change, opening/closing balance)", computed);
     }
     if filled > 0 {
         ctx.notes.push(format!("Sheet {label}: filled {filled} blank group label(s) from the row above."));
@@ -281,11 +314,11 @@ pub(crate) fn unpivot(s: &Sheet, h: &Header, p: &PivotSheet, ctx: &mut Ctx) -> O
         return None;
     }
 
-    let mut columns: Vec<Column> = id_names
-        .iter()
-        .zip(ids_out)
-        .map(|(n, v)| Column { name: n.clone(), data: ColumnData::Text(v) })
-        .collect();
+    let mut columns: Vec<Column> = Vec::new();
+    if nsec > 0 && !id_names.iter().any(|n| n.eq_ignore_ascii_case("section")) {
+        columns.push(Column { name: "Section".into(), data: ColumnData::Text(section_out) });
+    }
+    columns.extend(id_names.iter().zip(ids_out).map(|(n, v)| Column { name: n.clone(), data: ColumnData::Text(v) }));
     let mut taken2: HashSet<String> = columns.iter().map(|c| c.name.to_lowercase()).collect();
     if has_measure {
         columns.push(Column { name: crate::unique_name("Measure", &mut taken2), data: ColumnData::Text(measure_out) });
@@ -305,6 +338,7 @@ pub(crate) fn unpivot(s: &Sheet, h: &Header, p: &PivotSheet, ctx: &mut Ctx) -> O
         origin,
         issues: vec![Vec::new(); n],
         key: None,
+        alt_key: None,
         pivot: Some(PivotMeta { title: p.title.clone(), granularity: gran, id_names, has_measure }),
     })
 }
@@ -327,6 +361,25 @@ fn measure_column(fact: &Table, text: &str) -> Option<usize> {
     let cands: Vec<usize> = (0..fact.columns.len()).filter(|&j| fact.columns[j].data.is_numeric()).collect();
     if let Some(&j) = cands.iter().find(|&&j| words.contains(&crate::ncol(&fact.columns[j].name))) {
         return Some(j);
+    }
+    // every word of the column name appears in the title: "Freight_Cost", "Hours_Worked"
+    let all_words = |j: usize| {
+        let t = crate::report::name_tokens(&fact.columns[j].name);
+        let t: Vec<&String> = t.iter().filter(|w| !crate::parse::UNITS.iter().any(|u| u.label == w.as_str()) && w.len() > 1).collect();
+        !t.is_empty() && t.iter().all(|w| words.contains(*w) || (w.ends_with('s') && words.contains(&w[..w.len() - 1].to_string())))
+    };
+    if let Some(&j) = cands.iter().filter(|&&j| all_words(j)).max_by_key(|&&j| crate::report::name_tokens(&fact.columns[j].name).len()) {
+        return Some(j);
+    }
+    // a money column for "sales"/"revenue" reports: Net_Amount, Total_Value
+    if wants_money {
+        let ends = ["amount", "revenue", "sales", "value", "total"];
+        if let Some(&j) = cands.iter().find(|&&j| {
+            let n = crate::ncol(&fact.columns[j].name);
+            ends.iter().any(|e| n.ends_with(e)) && !n.contains("qty") && !n.contains("count")
+        }) {
+            return Some(j);
+        }
     }
     if wants_units {
         return cands.iter().copied().find(|&j| qty.contains(&crate::ncol(&fact.columns[j].name).as_str()));
@@ -443,6 +496,9 @@ mod tests {
         assert_eq!(parse_period("2023-Q1").unwrap().text(), "2023-Q1");
         assert_eq!(parse_period("2023").unwrap().text(), "2023");
         assert_eq!(parse_period("Dec").unwrap().text(), "Dec");
+        assert_eq!(parse_period("Jan-25").unwrap().text(), "2025-01");
+        assert_eq!(parse_period("Q3 24").unwrap().text(), "2024-Q3");
+        assert!(parse_period("25").is_none());
         assert!(parse_period("Revenue (USD)").is_none());
         assert!(parse_period("Region").is_none());
         let mut p = parse_period("2024").unwrap();

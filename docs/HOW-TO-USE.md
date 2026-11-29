@@ -66,7 +66,16 @@ In Power BI, click **Refresh**.
 ## Problems?
 - **"Windows protected your PC"**: click **More info → Run anyway**. (Your IT team can sign the app to remove this.)
 - **"Could not create … is it open?"**: close the file in Power BI or Excel, then try again.
-- **A label was changed wrongly**: check `value_mappings.csv`. To turn the feature off, untick
-  *Standardize labels* under *More options*.
+- **A label was changed wrongly, or two labels mean the same thing** (e.g. `Hotel` and `Lodging`):
+  create `custom_mappings.csv` in the output folder and run again. It has three columns:
+
+  ```
+  Column,From,To
+  Category,Hotel,Lodging
+  Status,For Approval,Pending
+  *,N/R,
+  ```
+  `*` means any column; an empty `To` blanks the value. Your rules are applied first.
+  To turn automatic label changes off entirely, untick *Standardize labels* under *More options*.
 - **Dates look wrong (month and day swapped)**: under *More options*, change *Text dates like 03/04/2026 mean*.
   Rows where the order had to be guessed are marked *Ambiguous* in DQ_Issues.

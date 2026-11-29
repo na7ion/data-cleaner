@@ -70,8 +70,32 @@ const KNOWN_ALIASES: &[(&str, &str)] = &[
     ("ksa", "saudi arabia"),
     ("ph", "philippines"),
     ("phl", "philippines"),
+    ("phils", "philippines"),
     ("prc", "china"),
+    ("spore", "singapore"),
+    // ISO country codes (only applied when the full name is in the column)
+    ("sg", "singapore"), ("jp", "japan"), ("au", "australia"), ("de", "germany"), ("fr", "france"),
+    ("es", "spain"), ("it", "italy"), ("ae", "united arab emirates"), ("in", "india"), ("id", "indonesia"),
+    ("my", "malaysia"), ("th", "thailand"), ("vn", "vietnam"), ("cn", "china"), ("hk", "hong kong"),
+    ("kr", "south korea"), ("ca", "canada"), ("mx", "mexico"), ("br", "brazil"), ("nl", "netherlands"),
+    ("ch", "switzerland"), ("nz", "new zealand"), ("za", "south africa"), ("sa", "saudi arabia"),
+    // common business codes
+    ("p1", "critical"), ("p2", "high"), ("p3", "medium"), ("p4", "low"),
+    ("sev1", "critical"), ("sev2", "high"), ("sev3", "medium"), ("sev4", "low"),
+    ("wip", "in progress"), ("ip", "in progress"),
+    ("vl", "vacation leave"), ("vl", "vacation"), ("sl", "sick leave"), ("sl", "sick"),
+    ("el", "emergency leave"), ("ml", "maternity leave"), ("pl", "paternity leave"),
+    ("pd", "paid"), ("o s", "out of stock"), ("oos", "out of stock"), ("tbc", "to be confirmed"),
 ];
+
+/// Values compared with spaces removed: "Fed Ex" = "FedEx", "E-mail" = "Email".
+fn compact(k: &str) -> String {
+    k.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn has_digit(k: &str) -> bool {
+    k.chars().any(|c| c.is_ascii_digit())
+}
 
 struct Uf(Vec<usize>);
 impl Uf {
@@ -126,13 +150,37 @@ fn is_subsequence(short: &str, long: &str) -> bool {
     short.chars().all(|c| it.any(|x| x == c))
 }
 
-/// Does rare variant `v` look like an abbreviation / plural / typo of `t`?
+/// Extra words that don't change what a label means.
+const SUFFIX_WORDS: &[&str] = &[
+    "dept", "department", "division", "team", "unit", "group", "section", "office", "inc", "corp",
+    "corporation", "co", "company", "ltd", "llc", "plc", "express", "logistics", "services", "service",
+    "sent", "stage", "status", "category", "type",
+];
+/// Extra words that DO change the meaning: never merge across them.
+const QUALIFIERS: &[&str] = &[
+    "partial", "partially", "not", "non", "un", "semi", "half", "pre", "post", "over", "under",
+    "pending", "awaiting", "failed", "no", "never", "sub", "ex", "former", "previous", "past", "anti",
+    "almost", "without", "incomplete", "cancelled", "canceled", "rejected", "reversed", "void",
+];
+
+/// Short form of one word: "mla" → "manila", "fin" → "finance", "ops" → "operations".
+fn word_abbrev(v: &str, t: &str) -> bool {
+    v.len() >= 2 && v.len() < t.len() && v.chars().next() == t.chars().next() && (t.starts_with(v) || is_subsequence(v, t))
+}
+
+/// Words of a label, without filler words.
+fn words(k: &str) -> Vec<&str> {
+    k.split(' ').filter(|w| !w.is_empty() && !matches!(*w, "and" | "of" | "the")).collect()
+}
+
+/// Does rare variant `v` look like an abbreviation / plural / typo / longer or
+/// shorter form of `t`? (Keys are already lower-case, punctuation removed.)
 fn fuzzy_rule(v: &str, t: &str) -> Option<&'static str> {
     if singular(v) == singular(t) {
         return Some("singular / plural");
     }
-    let vc: String = v.chars().filter(|c| !c.is_whitespace()).collect();
-    let tc: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let vc = compact(v);
+    let tc = compact(t);
     if vc.len() >= 3 && vc.len() < tc.len() && tc.starts_with(&vc) && !v.contains(' ') {
         return Some("abbreviation");
     }
@@ -142,7 +190,34 @@ fn fuzzy_rule(v: &str, t: &str) -> Option<&'static str> {
             return Some("abbreviation");
         }
     }
-    if vc.len() >= 6 && tc.len() >= 6 && levenshtein(&vc, &tc) <= 2 {
+    // single-letter code: "A" for "Active"
+    if vc.len() == 1 && vc.chars().all(|c| c.is_alphabetic()) && tc.starts_with(&vc) {
+        return Some("single-letter code");
+    }
+    let (vw, tw) = (words(v), words(t));
+    // word by word: "Mla Branch" → "Manila Branch", "N Amer" → "North America"
+    if vw.len() == tw.len() && vw.len() > 1 && vw.iter().zip(&tw).all(|(a, b)| a == b || word_abbrev(a, b)) {
+        return Some("abbreviation");
+    }
+    // shorter / longer form: "Won" → "Closed Won", "DHL" → "DHL Express",
+    // "Proposal Sent" → "Proposal", "Sales Dept" → "Sales" — but never when the
+    // extra words change the meaning ("Partially Paid" is not "Paid")
+    let (short, long, shorter) = if vw.len() < tw.len() { (&vw, &tw, true) } else { (&tw, &vw, false) };
+    if !short.is_empty() && short.len() < long.len() && short.iter().all(|w| long.contains(w)) {
+        let extra: Vec<&&str> = long.iter().filter(|w| !short.contains(w)).collect();
+        if extra.iter().any(|w| QUALIFIERS.contains(w)) {
+            return None;
+        }
+        let suffix = extra.iter().all(|w| SUFFIX_WORDS.contains(w));
+        return Some(match (shorter, suffix) {
+            (true, true) => "shorter form (suffix words)",
+            (true, false) => "shorter form",
+            (false, true) => "longer form (suffix words)",
+            (false, false) => "longer form",
+        });
+    }
+    // spelling slip — never for codes/IDs that contain digits
+    if !has_digit(&vc) && !has_digit(&tc) && vc.len() >= 6 && tc.len() >= 6 && levenshtein(&vc, &tc) <= 2 {
         return Some("typo");
     }
     None
@@ -167,7 +242,7 @@ fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na:
     let mut members: Vec<Vec<(&str, usize)>> = Vec::new();
     for (orig, &n) in counts {
         let k = norm_key(orig);
-        let i = *key_idx.entry(k.clone()).or_insert_with(|| {
+        let i = *key_idx.entry(compact(&k)).or_insert_with(|| {
             keys.push(k.clone());
             members.push(Vec::new());
             keys.len() - 1
@@ -184,19 +259,22 @@ fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na:
     if standardize {
         // known aliases (only if the canonical value exists in this family)
         for (i, k) in keys.iter().enumerate() {
-            if let Some((_, canon)) = KNOWN_ALIASES.iter().find(|(v, _)| v == k) {
-                if let Some(&ci) = key_idx.get(*canon) {
-                    uf.union(i, ci);
-                    rule[i] = Some("known alias");
-                    preferred[ci] = true;
-                }
+            let ck = compact(k);
+            let hit = KNOWN_ALIASES
+                .iter()
+                .filter(|(v, _)| compact(v) == ck)
+                .find_map(|(_, canon)| key_idx.get(&compact(canon)).copied().filter(|&ci| ci != i));
+            if let Some(ci) = hit {
+                uf.union(i, ci);
+                rule[i] = Some("known alias");
+                preferred[ci] = true;
             }
         }
         // name order
         for (i, m) in members.iter().enumerate() {
             for (orig, _) in m {
                 if let Some(sk) = swapped_name_key(orig) {
-                    if let Some(&ci) = key_idx.get(&sk) {
+                    if let Some(&ci) = key_idx.get(&compact(&sk)) {
                         if ci != i {
                             uf.union(i, ci);
                             rule[i] = Some("name order (Last, First)");
@@ -209,16 +287,18 @@ fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na:
         // fuzzy: category-like columns only
         let categorical = g <= 100 && (g as f64) <= 0.3 * total as f64;
         if categorical {
-            let maxc = gcount.iter().copied().max().unwrap_or(0);
-            let majors: Vec<usize> = (0..g).filter(|&i| gcount[i] as f64 >= 0.2 * maxc as f64).collect();
-            for i in 0..g {
-                if majors.contains(&i) || uf.find(i) != i && rule[i].is_some() {
+            // a rare variant maps to a value at least 5× more common
+            let mut order: Vec<usize> = (0..g).collect();
+            order.sort_by_key(|&i| gcount[i]);
+            for i in order {
+                if rule[i].is_some() {
                     continue;
                 }
-                let hits: Vec<(usize, &'static str)> = majors
-                    .iter()
-                    .filter(|&&t| t != i && gcount[i] * 5 <= gcount[t])
-                    .filter_map(|&t| fuzzy_rule(&keys[i], &keys[t]).map(|r| (t, r)))
+                // word-based rules are strong (2× rarer is enough); guesses need 5×
+                let hits: Vec<(usize, &'static str)> = (0..g)
+                    .filter(|&t| t != i && gcount[i] * 2 <= gcount[t] && rule[t].is_none())
+                    .filter_map(|t| fuzzy_rule(&keys[i], &keys[t]).map(|r| (t, r)))
+                    .filter(|(t, r)| matches!(*r, "singular / plural" | "shorter form (suffix words)" | "longer form (suffix words)") || gcount[i] * 5 <= gcount[*t])
                     .collect();
                 let targets: std::collections::HashSet<usize> = hits.iter().map(|(t, _)| uf.find(*t)).collect();
                 if targets.len() == 1 {
@@ -255,7 +335,7 @@ fn resolve_family(counts: &BTreeMap<String, usize>, standardize: bool, blank_na:
         let canon = best[&root];
         let set_size = sizes[&root];
         for (orig, _) in &members[i] {
-            if blank_na && keys[i] == "na" && set_size == 1 {
+            if blank_na && compact(&keys[i]) == "na" && set_size == 1 {
                 out.insert(orig.to_string(), (None, "placeholder NA → blank".to_string()));
                 continue;
             }
@@ -277,7 +357,108 @@ fn excluded(name: &str) -> bool {
     n.starts_with("source") || n == "dqissues"
 }
 
+/// Parse one CSV line (handles quotes).
+fn csv_fields(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut q = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, q) {
+            ('"', true) if chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            ('"', _) => q = !q,
+            (',', false) => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out.into_iter().map(|s| s.trim().to_string()).collect()
+}
+
+/// custom_mappings.csv: Column,From,To  (Column may be * for any column).
+/// Lets the user teach synonyms no algorithm can know (Hotel → Lodging).
+/// Match a value against a master list (e.g. Carriers.Carrier): known aliases
+/// and the fuzzy rules, with the master as the authority (no frequency rule).
+pub(crate) fn match_to_master(v: &str, masters: &[String]) -> Option<(String, &'static str)> {
+    let k = norm_key(v);
+    let ck = compact(&k);
+    if let Some(m) = masters.iter().find(|m| compact(&norm_key(m)) == ck) {
+        return Some((m.clone(), "case / spacing / punctuation"));
+    }
+    for (a, canon) in KNOWN_ALIASES {
+        if compact(a) == ck {
+            if let Some(m) = masters.iter().find(|m| compact(&norm_key(m)) == compact(canon)) {
+                return Some((m.clone(), "known alias"));
+            }
+        }
+    }
+    let hits: Vec<(&String, &'static str)> = masters.iter().filter_map(|m| fuzzy_rule(&k, &norm_key(m)).map(|r| (m, r))).collect();
+    (hits.len() == 1).then(|| (hits[0].0.clone(), hits[0].1))
+}
+
+pub(crate) fn load_custom(path: &std::path::Path) -> Vec<(String, String, String)> {
+    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
+    let mut out = Vec::new();
+    for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let f = csv_fields(line);
+        if f.len() < 3 || f[1].is_empty() {
+            continue;
+        }
+        if i == 0 && f[0].eq_ignore_ascii_case("column") {
+            continue;
+        }
+        let col = if f[0] == "*" || f[0].is_empty() { "*".to_string() } else { crate::ncol(&f[0]) };
+        out.push((col, compact(&norm_key(&f[1])), f[2].clone()));
+    }
+    out
+}
+
+fn apply_custom(tables: &mut [Table], ctx: &mut Ctx) {
+    if ctx.custom.is_empty() {
+        return;
+    }
+    let custom = ctx.custom.clone();
+    let mut applied = 0;
+    for t in tables.iter_mut() {
+        for c in t.columns.iter_mut() {
+            if excluded(&c.name) {
+                continue;
+            }
+            let cn = crate::ncol(&c.name);
+            let rules: Vec<&(String, String, String)> = custom.iter().filter(|r| r.0 == "*" || r.0 == cn).collect();
+            if rules.is_empty() {
+                continue;
+            }
+            let mut per: BTreeMap<(String, String), usize> = BTreeMap::new();
+            if let crate::ColumnData::Text(v) = &mut c.data {
+                for s in v.iter_mut() {
+                    let Some(orig) = s.clone() else { continue };
+                    let k = compact(&norm_key(&orig));
+                    if let Some(r) = rules.iter().find(|r| r.1 == k) {
+                        if r.2 != orig {
+                            *per.entry((orig, r.2.clone())).or_default() += 1;
+                            *s = if r.2.is_empty() { None } else { Some(r.2.clone()) };
+                        }
+                    }
+                }
+            }
+            for ((from, to), rows) in per {
+                applied += rows;
+                ctx.mappings.push(Mapping { table: t.name.clone(), column: c.name.clone(), from, to, rows, rule: "your custom_mappings.csv".into() });
+            }
+        }
+    }
+    if applied > 0 {
+        ctx.notes.push(format!("Applied {applied} value change(s) from custom_mappings.csv."));
+        ctx.applied("Values changed by your custom_mappings.csv", applied);
+    }
+}
+
 pub(crate) fn standardize(tables: &mut [Table], ctx: &mut Ctx) {
+    apply_custom(tables, ctx);
     // families: same normalized column name, text columns
     let mut families: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     for (ti, t) in tables.iter().enumerate() {
@@ -396,6 +577,33 @@ mod tests {
         assert_eq!(m.get("Furnitures"), Some(&Some("Furniture".into())));
         assert_eq!(m.get("Office Supply"), Some(&Some("Office Supplies".into())));
         assert_eq!(m.get("Stationery"), None, "not guessable from spelling — fixed from master data instead");
+    }
+
+    #[test]
+    fn stages_and_codes() {
+        let m = resolve(&[("Prospecting", 80), ("Prospect", 9), ("Qualification", 75), ("Qual.", 8), ("Proposal", 79), ("Proposal Sent", 9),
+            ("Negotiation", 70), ("Nego", 5), ("Negotiating", 6), ("Closed Won", 77), ("Won", 6), ("closed-won", 5), ("Closed Lost", 75), ("Lost", 7)]);
+        for (v, want) in [("Prospect", "Prospecting"), ("Qual.", "Qualification"), ("Proposal Sent", "Proposal"), ("Nego", "Negotiation"),
+            ("Negotiating", "Negotiation"), ("Won", "Closed Won"), ("closed-won", "Closed Won"), ("Lost", "Closed Lost")] {
+            assert_eq!(m.get(v), Some(&Some(want.to_string())), "{v}");
+        }
+        let m = resolve(&[("Present", 1500), ("P", 90), ("Absent", 250), ("A", 30), ("Late", 260), ("L", 25), ("On Leave", 240), ("OL", 20), ("Leave", 15)]);
+        for (v, want) in [("P", "Present"), ("A", "Absent"), ("L", "Late"), ("OL", "On Leave"), ("Leave", "On Leave")] {
+            assert_eq!(m.get(v), Some(&Some(want.to_string())), "{v}");
+        }
+        let m = resolve(&[("Critical", 50), ("High", 60), ("Medium", 70), ("Low", 40), ("P1", 20), ("P2", 25), ("P3", 30), ("P4", 15), ("WIP", 10), ("In Progress", 60)]);
+        assert_eq!(m.get("P1"), Some(&Some("Critical".into())));
+        assert_eq!(m.get("WIP"), Some(&Some("In Progress".into())));
+        let m = resolve(&[("ACC1005", 7), ("ACC1905", 1), ("ACC1006", 6)]);
+        assert!(m.get("ACC1905").is_none(), "IDs are never typo-matched");
+        let m = resolve(&[("Head Office", 300), ("Manila Branch", 280), ("Mla Branch", 20), ("HO", 15), ("Fed Ex", 10), ("FedEx", 200)]);
+        assert_eq!(m.get("Mla Branch"), Some(&Some("Manila Branch".into())));
+        assert_eq!(m.get("HO"), Some(&Some("Head Office".into())));
+        assert_eq!(m.get("Fed Ex"), Some(&Some("FedEx".into())));
+        let m = resolve(&[("Paid", 150), ("Partially Paid", 66), ("Unpaid", 60), ("Partial", 11), ("Not Started", 40), ("Started", 200)]);
+        assert!(m.get("Partially Paid").is_none(), "qualifier words block merges");
+        assert!(m.get("Not Started").is_none());
+        assert_eq!(m.get("Partial"), Some(&Some("Partially Paid".into())));
     }
 
     #[test]

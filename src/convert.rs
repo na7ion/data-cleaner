@@ -1,11 +1,13 @@
-//! Typing columns: dates, booleans, numbers (with percent-scale repair), text.
+//! Typing columns: dates, booleans, numbers (with units, currencies and
+//! percent-scale repair), clock times, codes, text.
 //! A column is only converted when (nearly) all of it converts; the values
 //! that don't are never dropped silently — they go to `rejected_values.csv`
 //! and the row's DQ_Issues.
 
-use crate::parse::{self, Order};
+use crate::parse::{self, Order, UnitKind, UNITS};
 use crate::{Cell, Column, ColumnData, Ctx, Rejected, Role, Table};
 use chrono::Timelike;
+use std::collections::{BTreeSet, HashMap};
 
 fn is_na(c: &Cell) -> bool {
     matches!(c, Cell::Text(s) if s.eq_ignore_ascii_case("na"))
@@ -13,9 +15,30 @@ fn is_na(c: &Cell) -> bool {
 
 fn fraction_hint(name: &str) -> bool {
     let n = crate::ncol(name);
-    ["discount", "disc", "rate", "pct", "percent", "percentage", "margin", "share", "tax", "commission"]
+    ["discount", "disc", "rate", "pct", "percent", "percentage", "margin", "share", "tax", "commission", "probability", "prob"]
         .iter()
         .any(|h| n.contains(h))
+}
+
+fn tokens(name: &str) -> Vec<String> {
+    crate::report::name_tokens(name)
+}
+
+/// Column names that hold a duration, where "8:30" means 8.5 hours.
+fn duration_like(name: &str) -> bool {
+    let t = tokens(name);
+    let has = |w: &str| t.iter().any(|x| x == w);
+    let clock = has("in") || has("out") || has("start") || has("end") || has("clock") || has("at");
+    !clock
+        && ["hours", "hour", "hrs", "hr", "duration", "worked", "spent", "resolution", "elapsed", "tat", "ot", "overtime", "time"]
+            .iter()
+            .any(|w| has(w))
+}
+
+/// Unit named in the column ("Transit_Days" → days, "Weight_kg" → kg).
+fn unit_from_name(name: &str, kind: UnitKind) -> Option<usize> {
+    let t = tokens(name);
+    UNITS.iter().position(|u| u.kind == kind && u.names.iter().any(|n| n.len() > 1 && t.iter().any(|x| x == n)))
 }
 
 pub(crate) fn typed_table(
@@ -36,16 +59,27 @@ pub(crate) fn typed_table(
     }
     let mut issues = vec![Vec::new(); n];
     let mut out = Vec::new();
+    let mut taken: std::collections::HashSet<String> = columns.iter().map(|c| c.to_lowercase()).collect();
     for (cname, cells) in columns.into_iter().zip(cols_cells) {
-        let data = convert_column(&name, &cname, cells, &origin, &mut issues, ctx);
-        out.push(Column { name: cname, data });
+        let conv = convert_column(&name, &cname, cells, &origin, &mut issues, ctx);
+        let final_name = match conv.rename {
+            Some(r) if !taken.contains(&r.to_lowercase()) => {
+                taken.insert(r.to_lowercase());
+                r
+            }
+            _ => cname,
+        };
+        out.push(Column { name: final_name, data: conv.data });
+        if let Some((ename, data)) = conv.extra {
+            let nm = crate::unique_name(&ename, &mut taken);
+            out.push(Column { name: nm, data });
+        }
     }
-    let mut taken: std::collections::HashSet<String> = out.iter().map(|c| c.name.to_lowercase()).collect();
     for (ename, vals) in extra {
         let nm = crate::unique_name(&ename, &mut taken);
         out.push(Column { name: nm, data: ColumnData::Text(vals.into_iter().map(Some).collect()) });
     }
-    Table { name, sheets, role: Role::Table, columns: out, origin, issues, key: None, pivot: None }
+    Table { name, sheets, role: Role::Table, columns: out, origin, issues, key: None, alt_key: None, pivot: None }
 }
 
 fn reject(ctx: &mut Ctx, table: &str, origin: &str, column: &str, raw: String, reason: &str) {
@@ -58,6 +92,24 @@ fn reject(ctx: &mut Ctx, table: &str, origin: &str, column: &str, raw: String, r
     });
 }
 
+pub(crate) struct Converted {
+    pub data: ColumnData,
+    pub rename: Option<String>,
+    pub extra: Option<(String, ColumnData)>,
+}
+
+fn plain(data: ColumnData) -> Converted {
+    Converted { data, rename: None, extra: None }
+}
+
+fn yes_no(s: &str) -> Option<bool> {
+    match s.trim().to_lowercase().as_str() {
+        "true" | "yes" | "y" => Some(true),
+        "false" | "no" | "n" => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn convert_column(
     table: &str,
     name: &str,
@@ -65,11 +117,11 @@ pub(crate) fn convert_column(
     origin: &[String],
     issues: &mut [Vec<String>],
     ctx: &mut Ctx,
-) -> ColumnData {
+) -> Converted {
     let n = cells.len();
     let nonnull_real = cells.iter().filter(|c| !c.is_null() && !is_na(c)).count();
     if cells.iter().all(|c| c.is_null()) {
-        return ColumnData::Text(vec![None; n]);
+        return plain(ColumnData::Text(vec![None; n]));
     }
     let threshold = if ctx.opts.coerce_mostly_numeric { 0.95 } else { 1.0 };
 
@@ -113,27 +165,37 @@ pub(crate) fn convert_column(
                     ));
                 }
                 let has_time = res.values.iter().flatten().any(|d| d.time().num_seconds_from_midnight() != 0);
-                return if has_time {
+                return plain(if has_time {
                     ColumnData::DateTime(res.values)
                 } else {
                     ColumnData::Date(res.values.into_iter().map(|o| o.map(|d| d.date())).collect())
-                };
+                });
             }
         }
     }
 
-    // ---- booleans
+    // ---- booleans (TRUE/FALSE, Yes/No, Y/N)
     let as_bool = |c: &Cell| -> Option<Option<bool>> {
         match c {
             Cell::Null => Some(None),
             Cell::Bool(b) => Some(Some(*b)),
-            Cell::Text(s) if s.eq_ignore_ascii_case("true") => Some(Some(true)),
-            Cell::Text(s) if s.eq_ignore_ascii_case("false") => Some(Some(false)),
+            Cell::Text(s) => yes_no(s).map(Some),
             _ => None,
         }
     };
     if cells.iter().all(|c| as_bool(c).is_some()) {
-        return ColumnData::Bool(cells.iter().map(|c| as_bool(c).unwrap()).collect());
+        let vals: Vec<Option<bool>> = cells.iter().map(|c| as_bool(c).unwrap()).collect();
+        let texts = cells.iter().filter(|c| matches!(c, Cell::Text(_))).count();
+        if texts > 0 {
+            ctx.notes.push(format!("Column '{name}': Yes/No, Y/N and TRUE/FALSE unified into a True/False column."));
+            ctx.applied("Yes/No / Y/N flags turned into True/False", texts);
+        }
+        return plain(ColumnData::Bool(vals));
+    }
+
+    // ---- numbers with units ("12.5 kg", "4h 30m", "8:30" in an hours column)
+    if let Some(c) = convert_units(table, name, &cells, origin, issues, ctx, nonnull_real, threshold) {
+        return c;
     }
 
     // ---- numbers
@@ -142,8 +204,8 @@ pub(crate) fn convert_column(
     let parsed: Vec<Option<parse::Num>> = cells
         .iter()
         .map(|c| match c {
-            Cell::Int(i) => Some(parse::Num { value: *i as f64, percent: false, decimal_comma: false }),
-            Cell::Float(f) => Some(parse::Num { value: *f, percent: false, decimal_comma: false }),
+            Cell::Int(i) => Some(parse::Num { value: *i as f64, percent: false, decimal_comma: false, currency: None }),
+            Cell::Float(f) => Some(parse::Num { value: *f, percent: false, decimal_comma: false, currency: None }),
             Cell::Text(s) => parse::parse_number(s, dc),
             _ => None,
         })
@@ -200,14 +262,171 @@ pub(crate) fn convert_column(
             }
         }
 
+        // several currencies in one column: never let them be summed blindly
+        let currencies: BTreeSet<&str> = parsed.iter().flatten().filter_map(|p| p.currency).collect();
+        let mut extra = None;
+        if currencies.len() >= 2 {
+            let list = currencies.iter().copied().collect::<Vec<_>>().join(", ");
+            let cur: Vec<Option<String>> = parsed.iter().map(|p| p.and_then(|x| x.currency).map(|c| c.to_string())).collect();
+            let unknown = (0..n).filter(|&i| vals[i].is_some() && cur[i].is_none()).count();
+            ctx.warnings.push(format!(
+                "{table}.{name} mixes currencies ({list}). The currency of each row is now in a separate Currency column — don't add amounts up across currencies without converting them{}.",
+                if unknown > 0 { format!("; {unknown} row(s) had no currency written") } else { String::new() }
+            ));
+            ctx.notes.push(format!("Column '{name}': amounts are in {list} — split the currency into its own column."));
+            ctx.applied("Currency codes split into a separate Currency column (mixed currencies)", n - unknown);
+            extra = Some(("Currency".to_string(), ColumnData::Text(cur)));
+        } else if let Some(c) = currencies.iter().next() {
+            ctx.notes.push(format!("Column '{name}': all written currencies are {c}."));
+        }
+
         let all_int = vals.iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < 9.0e15);
-        return if all_int {
+        let data = if all_int {
             ColumnData::Int(vals.into_iter().map(|o| o.map(|v| v as i64)).collect())
         } else {
             ColumnData::Float(vals)
         };
+        return Converted { data, rename: None, extra };
     }
 
-    // ---- text (labels are standardized later, across tables)
-    ColumnData::Text(cells.iter().map(|c| if c.is_null() { None } else { Some(c.label()) }).collect())
+    // ---- clock times ("8:05 AM", "17:12") → "HH:MM"
+    let clocks: Vec<Option<chrono::NaiveTime>> = cells.iter().map(|c| if let Cell::Text(s) = c { parse::parse_clock(s) } else { None }).collect();
+    let nclock = clocks.iter().flatten().count();
+    if nclock > 0 && nclock == nonnull_real && cells.iter().all(|c| matches!(c, Cell::Null | Cell::Text(_))) {
+        let changed = cells.iter().zip(&clocks).filter(|(c, t)| matches!((c, t), (Cell::Text(s), Some(t)) if *s != t.format("%H:%M").to_string())).count();
+        if changed > 0 {
+            ctx.notes.push(format!("Column '{name}': {changed} clock time(s) like '5:12 PM' written as 24-hour HH:MM."));
+            ctx.applied("Clock times written consistently as HH:MM", changed);
+        }
+        return plain(ColumnData::Text(clocks.iter().map(|t| t.map(|t| t.format("%H:%M").to_string())).collect()));
+    }
+
+    // ---- text; restore leading zeros of codes typed as numbers (0101 → 101)
+    let mut labels: Vec<Option<String>> = cells.iter().map(|c| if c.is_null() { None } else { Some(c.label()) }).collect();
+    let mut widths: HashMap<usize, usize> = HashMap::new();
+    for c in &cells {
+        if let Cell::Text(s) = c {
+            if s.len() > 1 && s.starts_with('0') && s.chars().all(|ch| ch.is_ascii_digit()) {
+                *widths.entry(s.len()).or_default() += 1;
+            }
+        }
+    }
+    if let Some((&w, _)) = widths.iter().max_by_key(|(_, c)| **c) {
+        let mut fixed = 0;
+        for (i, c) in cells.iter().enumerate() {
+            let num = match c {
+                Cell::Int(x) => Some(*x),
+                Cell::Float(f) if f.fract() == 0.0 && *f >= 0.0 => Some(*f as i64),
+                _ => None,
+            };
+            if let Some(x) = num {
+                let s = x.to_string();
+                if s.len() < w {
+                    labels[i] = Some(format!("{:0>w$}", s));
+                    fixed += 1;
+                }
+            }
+        }
+        if fixed > 0 {
+            ctx.notes.push(format!("Column '{name}': restored leading zeros on {fixed} code(s) Excel had turned into numbers (101 → 0101)."));
+            ctx.applied("Leading zeros restored on codes (101 → 0101)", fixed);
+        }
+    }
+    plain(ColumnData::Text(labels))
+}
+
+/// Values like "12.5 kg", "4h 30m", "270 mins", "3 days" (and "8:30" in an
+/// hours column) → one numeric column in a single unit.
+#[allow(clippy::too_many_arguments)]
+fn convert_units(
+    table: &str,
+    name: &str,
+    cells: &[Cell],
+    origin: &[String],
+    issues: &mut [Vec<String>],
+    ctx: &mut Ctx,
+    nonnull_real: usize,
+    threshold: f64,
+) -> Option<Converted> {
+    let hits: Vec<Option<(f64, UnitKind, usize)>> = cells.iter().map(|c| if let Cell::Text(s) = c { parse::parse_with_unit(s) } else { None }).collect();
+    let hmm: Vec<Option<f64>> = cells.iter().map(|c| if let Cell::Text(s) = c { parse::parse_hmm(s) } else { None }).collect();
+    let kinds: BTreeSet<UnitKind> = hits.iter().flatten().map(|h| h.1).collect();
+    let dur_name = duration_like(name);
+    let kind = match (kinds.len(), dur_name && hmm.iter().any(|h| h.is_some())) {
+        (1, _) => *kinds.iter().next().unwrap(),
+        (0, true) => UnitKind::Duration,
+        _ => return None,
+    };
+    let use_hmm = kind == UnitKind::Duration && (dur_name || hits.iter().flatten().count() > 0);
+    // every value must be a plain number, a number with a unit of this kind, or H:MM
+    let mut ok = 0;
+    for (i, c) in cells.iter().enumerate() {
+        let good = match c {
+            Cell::Int(_) | Cell::Float(_) => true,
+            Cell::Text(s) => hits[i].is_some() || (use_hmm && hmm[i].is_some()) || parse::parse_number(s, false).is_some(),
+            _ => false,
+        };
+        if good && !c.is_null() {
+            ok += 1;
+        }
+    }
+    if (ok as f64) < threshold * nonnull_real as f64 || ok == 0 {
+        return None;
+    }
+    // target unit: named in the column, else hours for durations, else the most used unit
+    let target = unit_from_name(name, kind).unwrap_or_else(|| {
+        if kind == UnitKind::Duration {
+            UNITS.iter().position(|u| u.label == "hours").unwrap()
+        } else {
+            let mut counts: HashMap<usize, usize> = HashMap::new();
+            for h in hits.iter().flatten() {
+                *counts.entry(h.2).or_default() += 1;
+            }
+            counts.into_iter().max_by_key(|(_, c)| *c).map(|(u, _)| u).unwrap_or(0)
+        }
+    });
+    let tu = &UNITS[target];
+    let mut vals: Vec<Option<f64>> = Vec::with_capacity(cells.len());
+    let (mut converted, mut failed) = (0, 0);
+    for (i, c) in cells.iter().enumerate() {
+        let v = match c {
+            Cell::Int(x) => Some(*x as f64),
+            Cell::Float(f) => Some(*f),
+            Cell::Text(s) => {
+                if let Some((base, _, _)) = hits[i] {
+                    converted += 1;
+                    Some(base / tu.factor)
+                } else if let (true, Some(h)) = (use_hmm, hmm[i]) {
+                    converted += 1;
+                    Some(h / tu.factor)
+                } else {
+                    parse::parse_number(s, false).map(|n| n.value)
+                }
+            }
+            _ => None,
+        };
+        if v.is_none() && !c.is_null() && !is_na(c) {
+            let raw = c.label();
+            issues[i].push(format!("Invalid {name}: '{raw}' is not a {}", if kind == UnitKind::Mass { "weight" } else { "duration" }));
+            reject(ctx, table, &origin[i], name, raw, "not a number with a unit");
+            failed += 1;
+        }
+        vals.push(v.map(|x| (x * 10000.0).round() / 10000.0));
+    }
+    let t = tokens(name);
+    let rename = if tu.names.iter().any(|n| t.iter().any(|x| x == n)) { None } else { Some(format!("{name}_{}", tu.label)) };
+    ctx.notes.push(format!(
+        "Column '{name}': {converted} value(s) with units (e.g. '12.5 kg', '4h 30m', '8:30') converted to {}{}{}.",
+        tu.label,
+        rename.as_ref().map(|r| format!("; renamed to {r}")).unwrap_or_default(),
+        if failed > 0 { format!("; {failed} unreadable value(s) rejected") } else { String::new() }
+    ));
+    ctx.applied("Numbers with units converted to one unit (12.5 kg, 4h 30m, 3 days)", converted);
+    let all_int = vals.iter().flatten().all(|v| v.fract() == 0.0);
+    let data = if all_int {
+        ColumnData::Int(vals.into_iter().map(|o| o.map(|v| v as i64)).collect())
+    } else {
+        ColumnData::Float(vals)
+    };
+    Some(Converted { data, rename, extra: None })
 }

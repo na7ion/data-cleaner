@@ -1,0 +1,8 @@
+Column,From,To
+Category,Hotel,Lodging
+Category,Accommodation,Lodging
+Category,Taxi/Grab,Transportation
+Category,Comms,Communication
+Category,Phone/Internet,Communication
+Status,For Approval,Pending
+Status,Appr.,Approved

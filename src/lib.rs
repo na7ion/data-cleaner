@@ -242,6 +242,8 @@ pub(crate) struct Ctx {
     pub checks: Vec<QualityCheck>,
     pub reconciliation: Vec<(bool, String)>,
     pub relationships: Vec<String>,
+    /// (column or *, value key, replacement) from custom_mappings.csv
+    pub custom: Vec<(String, String, String)>,
 }
 
 impl Ctx {
@@ -256,6 +258,7 @@ impl Ctx {
             checks: vec![],
             reconciliation: vec![],
             relationships: vec![],
+            custom: vec![],
         }
     }
     pub(crate) fn applied(&mut self, what: &str, n: usize) {
@@ -434,6 +437,8 @@ pub(crate) struct Table {
     /// Data-quality issues per row (become the DQ_Issues column).
     pub issues: Vec<Vec<String>>,
     pub key: Option<usize>,
+    /// a unique name column other tables refer to (Stores.Store), when they don't use the ID
+    pub alt_key: Option<usize>,
     pub pivot: Option<pivot::PivotMeta>,
 }
 
@@ -979,6 +984,11 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("Could not create output folder {}", out_dir.display()))?;
     let mut ctx = Ctx::new(opts.clone());
+    let custom_path = out_dir.join("custom_mappings.csv");
+    ctx.custom = aliases::load_custom(&custom_path);
+    if !ctx.custom.is_empty() {
+        ctx.notes.push(format!("Loaded {} rule(s) from {}.", ctx.custom.len(), custom_path.display()));
+    }
 
     // 1. load + classify
     let mut raws = Vec::new();
@@ -1034,6 +1044,7 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     if opts.validate {
         quality::check_formulas(&mut tables, &mut ctx);
         quality::flag_invalid_and_outliers(&mut tables, &mut ctx);
+        quality::check_date_order(&mut tables, &mut ctx);
     }
     quality::drop_blank_columns(&mut tables, &mut ctx);
     pivot::reconcile(&tables, &mut ctx);
