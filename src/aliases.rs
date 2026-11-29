@@ -209,7 +209,7 @@ fn fuzzy_rule(v: &str, t: &str) -> Option<&'static str> {
     let tc = compact(t);
     // prefix of the whole value ("Elec." → Electronics) or of its first word ("Partial" → Partially Paid)
     let first_word = t.split(' ').next().unwrap_or(t);
-    if vc.len() >= 3 && !v.contains(' ') && ((vc.len() < tc.len() && !t.contains(' ') && tc.starts_with(&vc)) || (t.contains(' ') && vc.len() < first_word.len() && first_word.starts_with(&vc))) {
+    if vc.len() >= 3 && !has_digit(&vc) && !has_digit(&tc) && !v.contains(' ') && ((vc.len() < tc.len() && !t.contains(' ') && tc.starts_with(&vc)) || (t.contains(' ') && vc.len() < first_word.len() && first_word.starts_with(&vc))) {
         return Some("abbreviation");
     }
     if (2..=4).contains(&vc.len()) && vc.chars().all(|c| c.is_alphabetic()) {
@@ -273,6 +273,9 @@ pub(crate) struct FamilyOpts<'a> {
     pub apply_suggested: bool,
     /// spellings used in master/dimension tables: they win
     pub master: &'a std::collections::HashSet<String>,
+    /// the column holds people's names: spelling and abbreviation merges are only
+    /// suggested ("Andersen" and "Anderson" are different people)
+    pub people: bool,
 }
 
 pub(crate) struct Resolved {
@@ -387,7 +390,7 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
                 if longs.len() == 1 && gcount[longs[0]] * 3 <= gcount[i] * 2 && gcount[i] * 50 >= total {
                     let t = longs[0];
                     full.union(i, t);
-                    safe.union(i, t);
+                    if !fo.people { safe.union(i, t); }
                     rule[i] = Some("abbreviation");
                     preferred[t] = true;
                 }
@@ -426,7 +429,7 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
                     // same value ("PENDNG"/"Pending", "cancel"/"Cancelled"); anything else is only suggested
                     full.union(i, t);
                     if matches!(r, "typo" | "word form (-ed)" | "abbreviation") {
-                        safe.union(i, t);
+                        if !fo.people { safe.union(i, t); }
                         // two equally common spellings: the longer one is usually the correct
                         // word (a letter dropped: PENDNG / Pending, Shiped / Shipped)
                         if r != "abbreviation" {
@@ -443,7 +446,7 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
                 let rare_enough = if word_rule { gcount[i] * 2 <= gcount[t] } else { gcount[i] * 5 <= gcount[t] };
                 full.union(i, t);
                 if rare_enough && !rule_is_semantic(r) {
-                    safe.union(i, t);
+                    if !fo.people { safe.union(i, t); }
                 }
                 rule[i] = Some(r);
             }
@@ -530,6 +533,117 @@ fn resolve_family(counts: &BTreeMap<String, usize>, fo: &FamilyOpts) -> Resolved
 fn excluded(name: &str) -> bool {
     let n = crate::ncol(name);
     n.starts_with("source") || n == "dqissues"
+}
+
+
+/// Columns whose values are not labels: identifiers and codes (OrderID, SKU,
+/// reference numbers: "GHOST" and "Ghost", "ORD0003" and "ORD-0003" are different
+/// keys), free text (notes, remarks), and columns where most values contain digits.
+/// Their values are never re-cased or merged.
+fn identifier_or_free_text(c: &crate::Column) -> bool {
+    is_identifier(c) || is_free_text(c)
+}
+
+fn is_free_text(c: &crate::Column) -> bool {
+    let n = crate::ncol(&c.name);
+    ["note", "notes", "remark", "remarks", "comment", "comments", "description", "desc", "memo", "address", "details", "reason", "feedback"].iter().any(|w| n.ends_with(w))
+}
+
+fn is_identifier(c: &crate::Column) -> bool {
+    let n = crate::ncol(&c.name);
+    if crate::quality::id_like_name(&c.name) || ["ref", "reference", "serial", "serialno", "tin", "account"].iter().any(|w| n.ends_with(w)) {
+        return true;
+    }
+    let crate::ColumnData::Text(v) = &c.data else { return false };
+    let vals: Vec<&String> = v.iter().flatten().collect();
+    let digits = vals.iter().filter(|s| s.chars().any(|ch| ch.is_ascii_digit())).count();
+    !vals.is_empty() && digits * 2 > vals.len()
+}
+
+/// Identifier columns get one fix only: the same code typed in a different letter
+/// case ("p1021" next to "P1021") takes the spelling that already exists — the
+/// master table's, else the clearly most common one. Nothing else changes:
+/// punctuation, spaces and leading zeros stay ("ORD0003" ≠ "ORD-0003"), and no
+/// new casing is invented ("GHOST" never becomes "Ghost").
+fn unify_identifier_case(tables: &mut [Table], ctx: &mut Ctx) {
+    let mut fams: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    for (ti, t) in tables.iter().enumerate() {
+        for (ci, c) in t.columns.iter().enumerate() {
+            if c.data.is_text() && !excluded(&c.name) && is_identifier(c) && !is_free_text(c) {
+                fams.entry(crate::ncol(&c.name)).or_default().push((ti, ci));
+            }
+        }
+    }
+    for (_, members) in fams {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut master = std::collections::HashSet::new();
+        for &(ti, ci) in &members {
+            if let crate::ColumnData::Text(v) = &tables[ti].columns[ci].data {
+                for s in v.iter().flatten() {
+                    *counts.entry(s.clone()).or_default() += 1;
+                    if tables[ti].role == crate::Role::Dimension {
+                        master.insert(s.clone());
+                    }
+                }
+            }
+        }
+        let mut groups: BTreeMap<String, Vec<(&String, usize)>> = BTreeMap::new();
+        for (s, &k) in &counts {
+            groups.entry(s.trim().to_uppercase()).or_default().push((s, k));
+        }
+        // the column's own style: when ≥ 90% of its values are written in upper case
+        // (ORD-105170), an odd lower-case "ord-105170" follows it
+        let total: usize = counts.values().sum();
+        let cased = |f: fn(&str) -> String| counts.iter().filter(|(s, _)| f(s) == **s && s.chars().any(|c| c.is_alphabetic())).map(|(_, k)| k).sum::<usize>();
+        let style: Option<fn(&str) -> String> = if cased(str::to_uppercase) * 10 >= total * 9 {
+            Some(str::to_uppercase)
+        } else if cased(str::to_lowercase) * 10 >= total * 9 {
+            Some(str::to_lowercase)
+        } else {
+            None
+        };
+        let mut map: HashMap<String, String> = HashMap::new();
+        for g in groups.values().filter(|g| g.len() > 1) {
+            let in_master: Vec<&&String> = g.iter().map(|(s, _)| s).filter(|s| master.contains(**s)).collect();
+            let styled = style.and_then(|f| g.iter().map(|(s, _)| *s).find(|s| f(s) == **s));
+            let target = if in_master.len() == 1 {
+                (*in_master[0]).clone()
+            } else if let Some(s) = styled {
+                s.clone()
+            } else {
+                let mut by: Vec<&(&String, usize)> = g.iter().collect();
+                by.sort_by(|a, b| b.1.cmp(&a.1));
+                if by[0].1 < 2 * by[1].1 {
+                    continue; // no clear standard spelling: leave them as they are
+                }
+                by[0].0.clone()
+            };
+            for (s, _) in g {
+                if **s != target {
+                    map.insert((*s).clone(), target.clone());
+                }
+            }
+        }
+        if map.is_empty() {
+            continue;
+        }
+        for &(ti, ci) in &members {
+            let tname = tables[ti].name.clone();
+            let cname = tables[ti].columns[ci].name.clone();
+            let mut per: BTreeMap<(String, String), usize> = BTreeMap::new();
+            if let crate::ColumnData::Text(v) = &mut tables[ti].columns[ci].data {
+                for s in v.iter_mut() {
+                    if let Some(new) = s.as_ref().and_then(|o| map.get(o)) {
+                        *per.entry((s.clone().unwrap(), new.clone())).or_default() += 1;
+                        *s = Some(new.clone());
+                    }
+                }
+            }
+            for ((from, to), rows) in per {
+                ctx.mappings.push(Mapping { table: tname.clone(), column: cname.clone(), from, to, rows, rule: "same ID in a different letter case".into() });
+            }
+        }
+    }
 }
 
 /// Parse one CSV line (handles quotes).
@@ -634,11 +748,14 @@ fn apply_custom(tables: &mut [Table], ctx: &mut Ctx) {
 
 pub(crate) fn standardize(tables: &mut [Table], ctx: &mut Ctx) {
     apply_custom(tables, ctx);
+    if ctx.opts.standardize_categories {
+        unify_identifier_case(tables, ctx);
+    }
     // families: same normalized column name, text columns
     let mut families: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     for (ti, t) in tables.iter().enumerate() {
         for (ci, c) in t.columns.iter().enumerate() {
-            if c.data.is_text() && !excluded(&c.name) {
+            if c.data.is_text() && !excluded(&c.name) && !identifier_or_free_text(c) {
                 families.entry(crate::ncol(&c.name)).or_default().push((ti, ci));
             }
         }
@@ -662,6 +779,10 @@ pub(crate) fn standardize(tables: &mut [Table], ctx: &mut Ctx) {
             region_col: ["region", "continent", "territory", "geo", "zone"].iter().any(|w| fname.contains(w)),
             apply_suggested: ctx.opts.apply_suggested_merges,
             master: &master,
+            people: {
+                let vals: Vec<&str> = counts.keys().map(|s| s.as_str()).collect();
+                crate::report::looks_personal_name(&tables[members[0].0].columns[members[0].1].name) || crate::report::looks_like_people(&vals)
+            },
         };
         let res = resolve_family(&counts, &fo);
         let map = res.applied;
@@ -749,7 +870,7 @@ mod tests {
     fn resolve_with(vals: &[(&str, usize)], apply_suggested: bool, region_col: bool, master: &[&str]) -> HashMap<String, Option<String>> {
         let counts: BTreeMap<String, usize> = vals.iter().map(|(s, n)| (s.to_string(), *n)).collect();
         let master: std::collections::HashSet<String> = master.iter().map(|s| s.to_string()).collect();
-        let fo = FamilyOpts { standardize: true, blank_na: true, region_col, apply_suggested, master: &master };
+        let fo = FamilyOpts { standardize: true, blank_na: true, region_col, apply_suggested, master: &master, people: false };
         resolve_family(&counts, &fo).applied.into_iter().map(|(k, (v, _))| (k, v)).collect()
     }
 

@@ -112,25 +112,65 @@ Every run writes **`dataprep_rules_template.ini`** to the output folder. Copy it
 | Section | What it controls | Example |
 |---|---|---|
 | `[dates]` | How to read dates like 03/04/2026 when nothing proves the order. `auto` (default) leaves them **blank and flagged**. | `order = day_first` |
-| `[rules]` | Allowed range per column (matched by name). Values outside are flagged as **Rule** violations and quarantined. `allow_returns = yes` (default) keeps consistent return lines; `no` quarantines every negative quantity. | `quantity = >0..10000`, `discount = 0..1`, `allow_returns = no` |
-| `[sentinels]` | Filler numbers that mean "unknown" (all-9s like 999999 by default) | `values = -1, 12345` |
+| `[rules]` | Allowed range per column (matched by name). Values outside are flagged as **Rule** violations and quarantined. A built-in rule that most of a column breaks (e.g. `discount = 0..1` on whole percents) is not applied and is reported instead; a rule you set here always applies. Zero quantities are allowed by default. `allow_returns = yes` (default) keeps consistent return lines; `no` quarantines every negative quantity. | `quantity = >0..10000`, `discount = 0..1`, `allow_returns = no` |
+| `[sentinels]` | Filler numbers that mean "unknown". By default an all-9s number (9999, 999999) counts only when it is far outside the column's normal values (more than 20× the median); values you list here always count. | `values = -1, 12345` |
 | `[currency]` | Exchange rates. With a base and rates, converted columns like `unit_price_PHP` are added. | `base = PHP`, `USD = 56.50` |
 | `[quarantine]` | What goes to quarantine: placeholder numbers, rule violations, duplicate master IDs, outliers | `outliers = yes` |
 | `[labels]` | Standard labels for any column (`*` = all columns) | `order_status = PENDNG => Pending` |
 
 ## Clean, flagged and quarantined rows
-- **Clean table** (`<Table>.parquet`): every row that can be used. Each row has `DQ_Status`
-  (Clean / Repaired / Warning / Error). Use **`Valid_For_Aggregation = TRUE`** in Power BI sums.
+- **Clean table** (`<Table>.parquet`): every row that can be used. It always has four quality
+  columns, even when every row is clean, so a Power BI refresh never loses them:
+  `Valid_For_Aggregation`, `DQ_Status` (Clean / Repaired / Warning / Error), `DQ_Issues`, `DQ_Repairs`.
+- **`Valid_For_Aggregation = FALSE`** means the row's *amounts* must not be added up: an outlier, a
+  near-duplicate, a placeholder or rule violation, an amount with no exchange rate, or an amount
+  that is still blank or invalid. Filter on `Valid_For_Aggregation = TRUE` in your sums.
+  Rows with a problem in a *descriptive* field only (an orphan CustomerID, an unreadable date) stay
+  `TRUE`, because their amounts are real and leaving them out would understate the totals. They
+  have `DQ_Status = Error` or `Warning`; filter on `DQ_Status` too if you want only fully clean rows.
 - **Quarantine table** (`<Table>_quarantine.parquet`): rows taken out of the clean table, each
   with its **`Quarantine_Reason`**: a placeholder number (999999), a business-rule violation, or a
   second version of a master ID. They are **not deleted**. Review them; don't load them into the model.
+  If **more than half** of a table would be quarantined, nothing is moved: that almost always means a
+  rule doesn't fit the table, so the rows stay (flagged) and the run is NOT PRODUCTION-READY.
 - **Removed rows** (`removed_rows.csv`): only blank rows, total rows and exact copies, each with its values.
 
 ## Production-ready check
-The first quality check says either **PRODUCTION-READY** or **NOT PRODUCTION-READY**, followed by the
-blockers. The blockers are:
-- a master ID that still repeats
+The first quality check gives one of three verdicts:
+
+| Verdict | Meaning |
+|---|---|
+| **PRODUCTION-READY** | Nothing left to review. |
+| **PRODUCTION-READY WITH WARNINGS** | Safe to load: the totals are right. Each *Review* line below it names rows or columns a person should look at (orphan IDs, unreadable or ambiguous dates, quarantined rows, near-duplicates…). |
+| **NOT PRODUCTION-READY** | Loading as-is would give wrong totals. Each *Blocker* line says what to fix. |
+
+The blockers are:
+- an empty table, or one where most rows break a rule
+- amounts that couldn't be converted (a currency with no rate in `[currency]`)
+- currencies mixed with no exchange rate at all
 - a placeholder number or rule violation still in a clean table
-- a measure column that is still text
-- a date column that is still text
-- currencies mixed with no exchange rate
+- a master ID that repeats, or a fact ID that repeats among rows that count in totals
+- a measure or date column that is still text
+
+## IDs, names and privacy
+- **ID and code columns** (OrderID, SKU, Account_Code, references…) are never turned into numbers
+  when they hold codes like `AB-12` or `0101`, never re-spelled, and never merged by punctuation:
+  `ORD0003` and `ORD-0003` stay two orders, `0101` and `101` two codes. The one fix applied is the
+  letter case of a code that already exists (`p1021` → `P1021` when the master has `P1021`).
+- **People's names** are never merged automatically. `Andersen` vs `Anderson` is only *suggested*
+  in `value_mappings.csv`.
+- **The Claude prompt** shows real values only for business-category columns (Region, Status,
+  Category, Channel…). Names, emails, phones, IDs and free text appear as patterns such as
+  `"XXX-9999"`. Tick *Also show example values* under *More options* to include more, or
+  *Strict privacy* to hide even the categories.
+
+## Re-running and output files
+- A run into the same folder first deletes the files the previous run wrote (they are listed in
+  `dataprep_manifest.txt`), so Power BI never picks up an old table next to the new ones. Your own
+  files there (`dataprep_rules.ini`, `custom_mappings.csv`, anything else) are never touched.
+- If a run fails, it removes what it had half-written and leaves `DATAPREP_FAILED.txt` with the reason.
+- In the CSV files, text that Excel would run as a formula (`=HYPERLINK(…)`, `@SUM(…)`) starts with
+  an apostrophe so it opens as plain text. The Parquet files keep the original value.
+- Excel cells hold at most 32,767 characters; longer text is cut in the `.xlsx` only.
+- A sheet with a stray value far below or to the right of the data (e.g. in cell XFD1048576) is
+  refused with a message: delete the empty rows and columns after your table and save again.

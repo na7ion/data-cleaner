@@ -94,6 +94,10 @@ pub(crate) fn looks_personal_name(name: &str) -> bool {
         "salesman", "requester", "assignee", "approver", "buyer", "seller", "member", "applicant",
         "cashier", "technician", "supervisor", "head", "lead", "reviewer", "handler", "preparer",
         "auditor", "inspector", "driver", "recruiter", "interviewer", "first", "last", "full", "middle",
+        "consultant", "advisor", "adviser", "officer", "clerk", "doctor", "physician", "nurse",
+        "teacher", "instructor", "engineer", "accountant", "sender", "recipient", "receiver",
+        "requestor", "attendee", "guest", "visitor", "worker", "associate", "specialist",
+        "coordinator", "analyst", "developer", "volunteer", "tenant", "beneficiary", "payee",
     ];
     const QUALIFIER: &[&str] = &[
         "id", "code", "count", "type", "no", "number", "segment", "group", "category", "status",
@@ -175,6 +179,21 @@ fn mentions_people(vals: &[&str]) -> bool {
     n > 0 && n * 10 >= distinct.len() * 3
 }
 
+/// Column names whose values are business categories, safe to show in the prompt.
+fn safe_category_name(name: &str) -> bool {
+    const SAFE: &[&str] = &[
+        "region", "country", "city", "province", "state", "territory", "area", "zone", "continent", "market",
+        "category", "subcategory", "segment", "type", "class", "group", "status", "stage", "channel", "source",
+        "method", "mode", "priority", "level", "tier", "department", "dept", "division", "brand", "product",
+        "carrier", "currency", "payment", "month", "quarter", "weekday", "day", "season", "shift", "size",
+        "color", "colour", "plan", "condition", "os", "platform", "branch", "warehouse", "location", "site",
+        "store", "outcome", "result", "line", "family", "model", "unit", "uom", "frequency", "severity",
+        "kind", "flag", "language", "industry", "sector", "service", "item", "storage", "processor", "memory",
+    ];
+    let t = name_tokens(name);
+    !t.is_empty() && !looks_personal_name(name) && t.iter().any(|w| SAFE.contains(&w.as_str()) || SAFE.iter().any(|s| w.ends_with(s) && w.len() > s.len() + 2))
+}
+
 /// Columns of free text: never show their values.
 fn free_text_name(name: &str) -> bool {
     let t = name_tokens(name);
@@ -198,7 +217,7 @@ fn looks_personal_values(vals: &[&str]) -> bool {
     (email + phone) * 2 > sample.len()
 }
 
-fn profile(c: &crate::Column, strict: bool, issue_kinds: &BTreeMap<String, usize>) -> ColumnProfile {
+fn profile(c: &crate::Column, strict: bool, show_values: bool, issue_kinds: &BTreeMap<String, usize>) -> ColumnProfile {
     let n = c.data.len();
     let blanks = n - c.data.nonnull();
     if matches!(c.name.as_str(), "DQ_Issues" | "DQ_Repairs" | "DQ_Status") {
@@ -278,9 +297,12 @@ fn profile(c: &crate::Column, strict: bool, issue_kinds: &BTreeMap<String, usize
             by_freq.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
             let personal = looks_personal_name(&c.name) || looks_personal_values(&vals) || looks_like_people(&vals) || mentions_people(&vals);
             let categorical = !free_text_name(&c.name) && distinct <= 50 && (distinct as f64) <= 0.5 * vals.len().max(1) as f64;
+            // by default only clearly safe category columns show values, and never values
+            // that look like identifiers (letters + digits: "TIN-100000", "AB-12")
+            let safe = (show_values || safe_category_name(&c.name)) && !by_freq.iter().any(|(s, _)| s.chars().any(|ch| ch.is_ascii_digit()) && s.chars().any(|ch| ch.is_alphabetic()));
             let d = if vals.is_empty() {
                 "no values".into()
-            } else if categorical && !personal && !strict {
+            } else if categorical && !personal && !strict && safe {
                 let shown: Vec<String> = by_freq.iter().take(if distinct <= 8 { 8 } else { 4 }).map(|(s, _)| format!("\"{s}\"")).collect();
                 format!("category with {distinct} distinct value(s): {}{}", shown.join(", "), if distinct > shown.len() { ", …" } else { "" })
             } else {
@@ -332,7 +354,7 @@ pub(crate) fn summarize(t: &Table, ctx: &Ctx) -> TableSummary {
         sheets: t.sheets.clone(),
         rows: t.rows(),
         key: t.key.map(|k| match t.key2 { Some(k2) => format!("{} + {}", t.columns[k].name, t.columns[k2].name), None => t.columns[k].name.clone() }),
-        profiles: t.columns.iter().map(|c| profile(c, ctx.opts.strict_privacy, &kinds)).collect(),
+        profiles: t.columns.iter().map(|c| profile(c, ctx.opts.strict_privacy, ctx.opts.show_values, &kinds)).collect(),
         preview_header: t.columns.iter().map(|c| c.name.clone()).collect(),
         preview: (0..preview_rows).map(|i| t.columns.iter().map(|c| c.data.display(i)).collect()).collect(),
     }
@@ -416,7 +438,7 @@ pub(crate) fn build_prompt(tables: &[TableSummary], ctx: &Ctx, pctx: &PromptCont
     };
 
     format!(
-"I have cleaned and transformed a multi-sheet Excel dataset locally using a custom data pipeline and exported it as Power BI-ready Parquet files. To protect data privacy, I am sharing only the table structure, column names, data types, and anonymized sample values below — not the actual dataset. Personal names, emails and phone numbers are masked.
+"I have cleaned and transformed a multi-sheet Excel dataset locally using a custom data pipeline and exported it as Power BI-ready Parquet files. To protect data privacy, I am sharing only the table structure, column names, data types, and anonymized sample values below — not the actual dataset. Only business categories (such as region, status or product category) show real values; names, emails, phone numbers, IDs and free text are masked as patterns.
 
 Act as an expert Power BI Architect and Data Analyst. Based on the schema below, design a complete, executive-ready Power BI dashboard blueprint that I can build immediately in Power BI Desktop.
 

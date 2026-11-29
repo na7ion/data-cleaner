@@ -292,10 +292,12 @@ fn messy_workbook() -> R {
     Ok(())
 }
 
-/// DATAPREP_PILOT=/path/pilot_sales_data.xlsx cargo test --release pilot -- --nocapture
+/// Needs the real pilot workbook, so it is not part of a plain `cargo test`:
+/// DATAPREP_PILOT=/path/pilot_sales_data.xlsx cargo test --release pilot -- --ignored --nocapture
 #[test]
+#[ignore = "needs DATAPREP_PILOT=<path to pilot_sales_data.xlsx>"]
 fn pilot_regression() -> R {
-    let Ok(p) = std::env::var("DATAPREP_PILOT") else { return Ok(()) };
+    let p = std::env::var("DATAPREP_PILOT").expect("set DATAPREP_PILOT=<path to pilot_sales_data.xlsx> to run this test");
     let file = std::path::PathBuf::from(p);
     let refs: Vec<SheetRef> = list_sheets(&file)?
         .into_iter()
@@ -457,7 +459,7 @@ fn notes_in_number_columns_and_zip() -> R {
     let zp = out.join("assets_PowerBI.zip");
     assert!(res.files.contains(&zp));
     let mut z = zip::ZipArchive::new(File::open(&zp)?)?;
-    let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().to_string()).collect();
+    let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().unwrap().to_string()).collect();
     for f in ["cleaned_data.parquet", "cleaned_data.csv", "claude_prompt.md", "assets_cleaned.xlsx", "rejected_values.csv"] {
         assert!(names.iter().any(|n| n == f), "{f} missing from zip: {names:?}");
     }

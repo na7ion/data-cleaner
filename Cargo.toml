@@ -16,11 +16,11 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = "0.4"
 calamine = { version = "0.38", features = ["dates"] }
-arrow-array = "54"
-arrow-schema = "54"
-parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
-rust_xlsxwriter = "0.80"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+arrow-array = "60"
+arrow-schema = "60"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
+rust_xlsxwriter = "0.104"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # GUI (Windows only, so the cleaning engine can also be built and tested on Linux)
 [target.'cfg(windows)'.dependencies]

@@ -225,6 +225,13 @@ impl eframe::App for App {
                                 ui.add_enabled(!busy && m.rows > 0, egui::Checkbox::new(on, text)).on_hover_text(hint);
                             }
                         });
+                        ui.horizontal_wrapped(|ui| {
+                            for (m, _) in f.sheets.iter() {
+                                if let Some(p) = &m.problem {
+                                    ui.colored_label(ERR, format!("⚠ {}: {p}", m.name));
+                                }
+                            }
+                        });
                     });
                 }
                 if let Some(i) = remove {
@@ -307,7 +314,8 @@ impl eframe::App for App {
                         ui.end_row();
                     });
                     ui.checkbox(&mut self.opts.strict_privacy, "🔒 Strict privacy: don't put ANY real values in the Claude prompt (patterns and rough ranges only)");
-                    ui.label(RichText::new("Your data never leaves this computer. Only the prompt text you choose to copy is shared, and names, emails and phone numbers are always masked.").weak().small());
+                    ui.checkbox(&mut self.opts.show_values, "Also show example values of other text columns in the prompt (off: only Region, Status, Category… columns show values)");
+                    ui.label(RichText::new("Your data never leaves this computer. Only the prompt text you choose to copy is shared. By default it shows real values only for business categories; names, emails, phone numbers, IDs and free text appear as patterns like \"XXX-9999\".").weak().small());
                 });
 
                 // ---------------- Step 4
@@ -353,10 +361,16 @@ impl eframe::App for App {
                     for w in &res.warnings {
                         ui.colored_label(WARN, format!("⚠ {w}"));
                     }
-                    if res.production_ready {
-                        ui.colored_label(OK, RichText::new("✔ PRODUCTION-READY: the clean tables passed the final validation").strong());
-                    } else {
-                        ui.colored_label(ERR, RichText::new("✖ NOT PRODUCTION-READY yet — see the blockers below").strong());
+                    match res.verdict {
+                        dataprep::Verdict::Ready => {
+                            ui.colored_label(OK, RichText::new("✔ PRODUCTION-READY: the clean tables passed the final validation").strong());
+                        }
+                        dataprep::Verdict::ReadyWithWarnings => {
+                            ui.colored_label(WARN, RichText::new("✔ PRODUCTION-READY WITH WARNINGS: safe to load — review the items marked ⚠ below").strong());
+                        }
+                        dataprep::Verdict::NotReady => {
+                            ui.colored_label(ERR, RichText::new("✖ NOT PRODUCTION-READY yet — the blockers below would make totals wrong").strong());
+                        }
                     }
                     ui.label(RichText::new(format!("{} row(s) modified · {} removed · {} quarantined (kept in *_quarantine tables) · {} flagged · {} value(s) couldn't be converted", res.modified_rows, res.removed_rows, res.quarantined_rows, res.flagged_rows, res.rejected)).strong());
                     ui.add_space(4.0);
@@ -395,7 +409,9 @@ impl eframe::App for App {
                         }
                         if let Some(x) = res.files.iter().find(|f| f.extension().map(|e| e == "xlsx").unwrap_or(false)) {
                             if ui.button("📊  Open Excel workbook").clicked() {
-                                let _ = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(x).spawn();
+                                // explorer opens the file with its default app; no cmd.exe, so "&" or "^" in a
+                                // file name can never be read as a command
+                                let _ = std::process::Command::new("explorer").arg(x).spawn();
                             }
                         }
                         if ui.button("📋  Copy Parquet file path").clicked() {

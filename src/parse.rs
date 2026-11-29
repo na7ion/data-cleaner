@@ -150,6 +150,19 @@ pub(crate) fn parse_number(s: &str, dc_locale: bool) -> Option<Num> {
     if percent {
         t.pop();
     }
+    // scientific notation as Excel writes it: "1e3", "2.5E-4", "1.2E+6"
+    if !percent && currency.is_none() {
+        if let Some((m, e)) = t.split_once(['e', 'E']) {
+            let mant_ok = !m.is_empty() && m.chars().all(|c| c.is_ascii_digit() || c == '.') && m.matches('.').count() <= 1 && m.chars().any(|c| c.is_ascii_digit()) && !(m.len() > 1 && m.starts_with('0') && !m.starts_with("0."));
+            let exp = e.strip_prefix('+').unwrap_or(e);
+            let exp_ok = { let d = exp.strip_prefix('-').unwrap_or(exp); !d.is_empty() && d.len() <= 3 && d.chars().all(|c| c.is_ascii_digit()) };
+            if mant_ok && exp_ok && m.chars().filter(|c| c.is_ascii_digit()).count() <= 15 {
+                let v: f64 = format!("{m}e{exp}").parse().ok()?;
+                let v = if neg { -v } else { v };
+                return v.is_finite().then_some(Num { value: v, percent: false, decimal_comma: false, currency: None });
+            }
+        }
+    }
     if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',') {
         return None;
     }
@@ -584,6 +597,12 @@ mod tests {
         assert_eq!(n("USD -12.5"), Some(-12.5));
         assert_eq!(n("-USDX 5"), None);
         assert_eq!(n("15,000-20,000"), None, "a range is not one number");
+        assert_eq!(n("1e3"), Some(1000.0));
+        assert_eq!(n("2.5E-4"), Some(0.00025));
+        assert_eq!(n("-1.2E+6"), Some(-1_200_000.0));
+        for bad in ["e5", "1e", "1e5000", "INF", "inf", "NaN", "1E5X", "12E3A"] {
+            assert_eq!(n(bad), None, "{bad}");
+        }
         for r in ["15,000-20,000", "2,000 – 10,000", "$100 to $200"] {
             assert!(is_number_range(r), "{r}");
         }

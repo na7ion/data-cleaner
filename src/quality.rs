@@ -4,23 +4,20 @@ use crate::aliases::norm_key;
 use crate::{ncol, ColumnData, Ctx, Mapping, QualityCheck, Role, Table};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Comparable key: case, spaces and punctuation ignored; numeric codes
-/// compared without leading zeros ("0101" = "101").
+/// Comparable key: the value as written, trimmed, case ignored. Punctuation and
+/// leading zeros are significant: "ORD0003" ≠ "ORD-0003" and "0101" ≠ "101" can be
+/// different records. Case alone is not: "ord-105170" typed in lower case is the
+/// same order as "ORD-105170" (seen on real data, where those rows were copies).
 fn key_value(d: &ColumnData, i: usize) -> Option<String> {
-    let raw = match d {
-        ColumnData::Text(v) => v[i].as_ref().map(|s| norm_key(s))?,
+    let s = match d {
+        ColumnData::Text(v) => v[i].as_ref().map(|s| s.trim().to_uppercase())?,
         ColumnData::Int(v) => v[i].map(|x| x.to_string())?,
         _ => return None,
     };
-    let c: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
-    if !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit()) {
-        let t = c.trim_start_matches('0');
-        return Some(if t.is_empty() { "0".into() } else { t.to_string() });
-    }
-    Some(c)
+    (!s.is_empty()).then_some(s)
 }
 
-fn id_like_name(name: &str) -> bool {
+pub(crate) fn id_like_name(name: &str) -> bool {
     let n = ncol(name);
     n == "id" || n.ends_with("id") || n.ends_with("code") || n.ends_with("key") || n.ends_with("sku")
         || n.ends_with("no") && n.len() > 2 || n.ends_with("number")
@@ -955,6 +952,7 @@ pub(crate) fn flag_invalid_and_outliers(tables: &mut [Table], ctx: &mut Ctx) {
         for &i in &returns {
             t.issues[i].push("Return line: negative quantity with matching negative amounts (kept and included in totals)".into());
         }
+        rescale_whole_percent_discount(t, ctx);
         if !returns.is_empty() {
             ctx.notes.push(format!("Table '{}': {} return line(s) (negative quantity and matching negative amounts) kept and flagged as Return — set allow_returns = no in dataprep_rules.ini to treat them as errors.", t.name, returns.len()));
         }
@@ -972,9 +970,33 @@ pub(crate) fn flag_invalid_and_outliers(tables: &mut [Table], ctx: &mut Ctx) {
             let mut pos: Vec<f64> = (0..n).filter_map(|i| t.columns[j].data.f64_at(i)).filter(|v| *v > 0.0 && !rules.is_sentinel(*v)).collect();
             let med = median(&mut pos);
             let (mut sentinel, mut broken, mut out) = (0, 0, 0);
+            // a rule that most of the column breaks doesn't fit the column (whole percents
+            // under "discount = 0..1", a currency amount under a fraction rule): report it
+            // instead of quarantining most of the table
+            // (a rule you set yourself in dataprep_rules.ini is always applied)
+            let bound = bound.filter(|b| {
+                if rules.user_bounds.contains(&b.pattern) {
+                    return true;
+                }
+                let vals: Vec<(usize, f64)> = (0..n).filter_map(|i| t.columns[j].data.f64_at(i).map(|v| (i, v))).filter(|(i, v)| !rules.is_sentinel(*v) && !(returns.contains(i) && *v < 0.0)).collect();
+                let bad = vals.iter().filter(|(_, v)| b.check(*v).is_some()).count();
+                let fits = bad < 5 || bad * 2 <= vals.len();
+                if !fits {
+                    ctx.warnings.push(format!(
+                        "{}.{name}: the rule '{} = {}' doesn't fit this column — {bad} of {} values are outside it, so it was not applied (no rows quarantined for it). Check the values; if they are right, set the rule you want in dataprep_rules.ini{}.",
+                        t.name, b.pattern, b.text(), vals.len(), if b.max.map(|m| m <= 1.0).unwrap_or(false) { format!(" (e.g. {} = 0..100 if these are whole percents)", b.pattern) } else { String::new() }
+                    ));
+                }
+                fits
+            });
             for i in 0..n {
                 let Some(v) = t.columns[j].data.f64_at(i) else { continue };
-                if !id_or_year && rules.is_sentinel(v) {
+                // an all-nines number is a filler only when it is far outside the column's
+                // normal values (99999 among quantities of 1–40); a 9,999 price among prices
+                // of 5,000–20,000 is a real price point. Your own [sentinels] values always count.
+                let listed = rules.sentinels.iter().any(|s| (s - v).abs() < 1e-9);
+                let far_out = med <= 0.0 || v.abs() > 20.0 * med;
+                if !id_or_year && rules.is_sentinel(v) && (listed || far_out) {
                     t.issues[i].push(format!("Placeholder {name}: {} looks like a filler value, not a real number", crate::fmt_float(v)));
                     sentinel += 1;
                     continue;
@@ -1003,6 +1025,46 @@ pub(crate) fn flag_invalid_and_outliers(tables: &mut [Table], ctx: &mut Ctx) {
             }
         }
     }
+}
+
+/// A discount column written in whole percents (5, 10, 15) next to amounts that
+/// prove it (Revenue = Qty × Price × (1 − Discount/100) on most rows): rescaled to
+/// fractions (0.05, 0.10, 0.15). Without that proof nothing is changed.
+fn rescale_whole_percent_discount(t: &mut Table, ctx: &mut Ctx) {
+    let (Some(d), Some(q), Some(p), Some(r)) = (find_any(t, DISC), find_any(t, QTY), find_any(t, PRICE), find_any(t, REV)) else { return };
+    let n = t.rows();
+    let vals: Vec<f64> = (0..n).filter_map(|i| t.columns[d].data.f64_at(i)).collect();
+    if vals.is_empty() || vals.iter().any(|v| *v < 0.0 || *v > 100.0) || vals.iter().filter(|v| **v > 1.0).count() * 2 < vals.len() {
+        return;
+    }
+    let (mut checked, mut ok) = (0, 0);
+    for i in 0..n {
+        let (Some(qv), Some(pv), Some(rv), Some(dv)) = (t.columns[q].data.f64_at(i), t.columns[p].data.f64_at(i), t.columns[r].data.f64_at(i), t.columns[d].data.f64_at(i)) else { continue };
+        if qv == 0.0 {
+            continue;
+        }
+        checked += 1;
+        let e = qv * pv * (1.0 - dv / 100.0);
+        if (rv - e).abs() <= 0.011 + 0.001 * e.abs() {
+            ok += 1;
+        }
+    }
+    if checked < 5 || (ok as f64) < 0.8 * checked as f64 {
+        return;
+    }
+    let name = t.columns[d].name.clone();
+    let mut changed = 0;
+    for i in 0..n {
+        if let Some(v) = t.columns[d].data.f64_at(i) {
+            if v != 0.0 {
+                t.columns[d].data.set_f64(i, v / 100.0);
+                t.issues[i].push(format!("Rescaled {name}: {} read as {}% → {}", crate::fmt_float(v), crate::fmt_float(v), crate::fmt_float(v / 100.0)));
+                changed += 1;
+            }
+        }
+    }
+    ctx.notes.push(format!("Table '{}': {name} is written in whole percents ({ok} of {checked} rows add up as Quantity × Price × (1 − {name}/100)) — rescaled to fractions.", t.name));
+    ctx.applied("Whole-percent discounts rescaled to fractions (10 → 0.10)", changed);
 }
 
 const START_WORDS: &[&str] = &[
@@ -1318,6 +1380,17 @@ pub(crate) fn split_quarantine(tables: &mut Vec<Table>, ctx: &mut Ctx) {
         if count == 0 {
             continue;
         }
+        // most of the table would leave: that's a wrong rule or a wrong reading of the
+        // file, not bad rows. Keep everything (flagged) and block the verdict instead.
+        if n >= 10 && count * 2 > n {
+            ctx.warnings.push(format!(
+                "{}: {count} of {n} rows ({}%) would be quarantined — that usually means a rule doesn't fit this table, so nothing was moved. The rows stay flagged in DQ_Issues; check the reasons and adjust dataprep_rules.ini.",
+                t.name,
+                count * 100 / n
+            ));
+            ctx.quarantine_stopped.push(t.name.clone());
+            continue;
+        }
         let mask: Vec<bool> = reasons.iter().map(|x| x.is_some()).collect();
         let keep: Vec<bool> = mask.iter().map(|m| !m).collect();
         let mut q = t.clone();
@@ -1354,56 +1427,97 @@ pub(crate) fn convert_currencies(tables: &mut [Table], ctx: &mut Ctx) {
         let n = t.rows();
         for j in money {
             let name = t.columns[j].name.clone();
-            let mut missing = 0;
-            let vals: Vec<Option<f64>> = (0..n)
-                .map(|i| {
-                    let v = t.columns[j].data.f64_at(i)?;
-                    let cur = t.columns[cc].data.text_at(i)?.to_uppercase();
-                    match rates.get(&cur) {
-                        Some(r) => Some((v * r * 100.0).round() / 100.0),
-                        None => {
-                            missing += 1;
-                            None
-                        }
-                    }
-                })
-                .collect();
             let newname = format!("{name}_{base}");
+            let mut missing = 0;
+            let mut no_rate: BTreeMap<String, usize> = BTreeMap::new();
+            let mut vals: Vec<Option<f64>> = vec![None; n];
+            for i in 0..n {
+                let Some(v) = t.columns[j].data.f64_at(i) else { continue };
+                // an amount with no currency, or a currency with no rate, can't be converted:
+                // every such row is counted and flagged, so the total isn't silently short
+                let cur = t.columns[cc].data.text_at(i).map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty());
+                match cur.as_ref().and_then(|c| rates.get(c)) {
+                    Some(r) => vals[i] = Some((v * r * 100.0).round() / 100.0),
+                    None => {
+                        missing += 1;
+                        let label = cur.clone().unwrap_or_else(|| "(blank)".into());
+                        t.issues[i].push(format!("Missing rate {newname}: no exchange rate for currency {label} — {newname} left blank"));
+                        *no_rate.entry(label).or_default() += 1;
+                    }
+                }
+            }
+            if missing > 0 {
+                let list = no_rate.iter().map(|(c, k)| format!("{c} ({k})")).collect::<Vec<_>>().join(", ");
+                ctx.unconverted.push((t.name.clone(), newname.clone(), missing));
+                ctx.warnings.push(format!("{}.{newname}: {missing} amount(s) could not be converted — no rate for {list}. Add the rates under [currency] in dataprep_rules.ini.", t.name));
+            }
             ctx.notes.push(format!("Table '{}': added {newname} — {name} converted to {base} with the rates in dataprep_rules.ini{}.", t.name, if missing > 0 { format!(" ({missing} row(s) have a currency without a rate and stay blank)") } else { String::new() }));
             t.columns.push(crate::Column { name: newname, data: ColumnData::Float(vals) });
         }
     }
 }
 
-/// Last gate before export: is every clean table safe to load as-is?
-pub(crate) fn production_check(tables: &[Table], ctx: &mut Ctx) -> bool {
+/// Last gate before export, in three levels:
+/// - NOT READY: the totals would be wrong if this were loaded as-is (empty or mostly
+///   quarantined table, amounts that couldn't be converted, rule violations still in a
+///   clean table, measures or dates still text, mixed currencies, repeated master keys,
+///   repeated fact keys among rows that count in totals).
+/// - READY WITH WARNINGS: safe to load, but some rows still carry problems a person
+///   should look at (orphans, invalid / ambiguous / missing values, unfit rules…).
+///   Each one is listed.
+/// - READY: nothing left.
+pub(crate) fn production_check(tables: &[Table], ctx: &mut Ctx) -> crate::Verdict {
     let mut blockers: Vec<String> = Vec::new();
+    let mut warns: Vec<String> = Vec::new();
     let mut passes: Vec<String> = Vec::new();
     for t in tables.iter().filter(|t| t.role != Role::Report && t.role != Role::Quarantine) {
+        let n = t.rows();
+        if n == 0 {
+            blockers.push(format!("{} is empty — no rows are left to load.", t.name));
+            continue;
+        }
+        if ctx.quarantine_stopped.contains(&t.name) {
+            blockers.push(format!("{}: most rows break a rule, so nothing was quarantined — a rule probably doesn't fit this table (see the warnings).", t.name));
+        }
+        let valid: Vec<bool> = (0..n).map(|i| crate::row_valid_for_totals(t, i)).collect();
         if let Some(k) = t.key {
-            let vals: Vec<String> = (0..t.rows()).filter_map(|i| key_value(&t.columns[k].data, i)).collect();
+            let vals: Vec<String> = (0..n).filter_map(|i| key_value(&t.columns[k].data, i)).collect();
             let d = vals.iter().collect::<HashSet<_>>().len();
             if t.role == Role::Dimension && d != vals.len() {
                 blockers.push(format!("{}.{} is a master key but has {} repeated value(s).", t.name, t.columns[k].name, vals.len() - d));
             } else if t.role == Role::Dimension {
                 passes.push(format!("{}.{}: one row per ID", t.name, t.columns[k].name));
             }
+            if t.role != Role::Dimension {
+                // repeated keys among rows that are summed double-count; repeated keys on
+                // rows already excluded from totals (near-duplicates) only need a look
+                let mut seen: HashMap<String, usize> = HashMap::new();
+                for i in (0..n).filter(|&i| valid[i]) {
+                    if let Some(kv) = row_key(t, i) {
+                        *seen.entry(kv).or_default() += 1;
+                    }
+                }
+                let dup: usize = seen.values().filter(|&&c| c > 1).map(|c| c - 1).sum();
+                if dup > 0 {
+                    blockers.push(format!("{}.{}: {dup} repeated value(s) among rows that count in totals — they would be added twice. Check them in DQ_Issues or tick \"Also remove near-duplicates\".", t.name, key_label(t)));
+                }
+            }
         }
         let bad = t.issues.iter().filter(|i| i.iter().any(|s| s.starts_with("Placeholder") || s.starts_with("Rule "))).count();
-        if bad > 0 {
+        if bad > 0 && !ctx.quarantine_stopped.contains(&t.name) {
             blockers.push(format!("{}: {bad} row(s) with placeholder numbers or rule violations are still in the clean table (quarantine is switched off).", t.name));
         }
         for c in &t.columns {
-            let n = ncol(&c.name);
-            if c.data.is_text() && ["amount", "price", "quantity", "qty", "total", "revenue", "cost", "discount"].iter().any(|w| n.ends_with(w)) {
+            let cn = ncol(&c.name);
+            if c.data.is_text() && ["amount", "price", "quantity", "qty", "total", "revenue", "cost", "discount"].iter().any(|w| cn.ends_with(w)) {
                 blockers.push(format!("{}.{} should hold numbers but is text.", t.name, c.name));
             }
-            if c.data.is_text() && n.ends_with("date") {
+            if c.data.is_text() && cn.ends_with("date") {
                 blockers.push(format!("{}.{} should hold dates but is text.", t.name, c.name));
             }
         }
         if let Some(cc) = t.columns.iter().position(|c| matches!(ncol(&c.name).as_str(), "currency" | "curr" | "currencycode" | "ccy")) {
-            let curs: HashSet<String> = (0..t.rows()).filter_map(|i| t.columns[cc].data.text_at(i).map(|s| s.to_uppercase())).collect();
+            let curs: HashSet<String> = (0..n).filter_map(|i| t.columns[cc].data.text_at(i).map(|s| s.to_uppercase())).collect();
             let converted = t.columns.iter().any(|c| ctx.rules.base_currency.as_ref().map(|b| c.name.ends_with(&format!("_{b}"))).unwrap_or(false));
             if curs.len() > 1 && !converted {
                 let mut l: Vec<String> = curs.into_iter().collect();
@@ -1411,21 +1525,56 @@ pub(crate) fn production_check(tables: &[Table], ctx: &mut Ctx) -> bool {
                 blockers.push(format!("{} mixes currencies ({}) with no exchange rate — amounts can't be added up. Add [currency] base and rates to dataprep_rules.ini, or report each currency separately.", t.name, l.join(", ")));
             }
         }
+        for (tn, col, k) in ctx.unconverted.iter().filter(|u| u.0 == t.name) {
+            blockers.push(format!("{tn}.{col}: {k} amount(s) have no exchange rate and are blank — the converted total would be short."));
+        }
+        // what is still in the clean table, by kind of problem
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        for row in &t.issues {
+            let mut seen = HashSet::new();
+            for s in row.iter().filter(|s| crate::severity(s) != crate::Severity::Repair) {
+                let k = s.split(':').next().unwrap_or("").trim().to_string();
+                if k.starts_with("Return line") || k.starts_with("Rescaled") || !seen.insert(k.clone()) {
+                    continue;
+                }
+                *kinds.entry(k).or_default() += 1;
+            }
+        }
+        for (k, c) in kinds {
+            warns.push(format!("{}: {c} row(s) flagged '{k}' (see DQ_Issues).", t.name));
+        }
     }
-    let ready = blockers.is_empty();
-    let mut checks = vec![crate::QualityCheck {
-        ok: ready,
-        text: if ready {
-            "PRODUCTION-READY: the clean tables pass the final validation (unique master keys, no placeholder numbers or rule violations, numeric measures, real dates, one currency or converted amounts).".into()
-        } else {
-            format!("NOT PRODUCTION-READY: {} blocker(s) must be resolved before loading into Power BI.", blockers.len())
-        },
-    }];
+    // quarantined rows are out of the model on purpose, but a person should see them
+    for q in tables.iter().filter(|t| t.role == Role::Quarantine && t.rows() > 0) {
+        warns.push(format!("{} row(s) were moved to {} (left out of the model, with their reasons) — check that they really are bad rows.", q.rows(), q.name));
+    }
+    for w in &ctx.warnings {
+        warns.push(w.clone());
+    }
+    for c in ctx.checks.iter().filter(|c| !c.ok) {
+        warns.push(c.text.clone());
+    }
+    let mut seen = HashSet::new();
+    warns.retain(|w| seen.insert(w.clone()));
+    let verdict = if !blockers.is_empty() {
+        crate::Verdict::NotReady
+    } else if !warns.is_empty() {
+        crate::Verdict::ReadyWithWarnings
+    } else {
+        crate::Verdict::Ready
+    };
+    let head = match verdict {
+        crate::Verdict::Ready => "PRODUCTION-READY: the clean tables pass the final validation (unique keys, no placeholder numbers or rule violations, numeric measures, real dates, every amount in one currency or converted) and no rows are flagged.".to_string(),
+        crate::Verdict::ReadyWithWarnings => format!("PRODUCTION-READY WITH WARNINGS: safe to load — totals are not affected — but {} item(s) below should be reviewed. Rows with Valid_For_Aggregation = FALSE are left out of totals.", warns.len()),
+        crate::Verdict::NotReady => format!("NOT PRODUCTION-READY: {} blocker(s) would make totals wrong and must be resolved before loading into Power BI.", blockers.len()),
+    };
+    let mut checks = vec![crate::QualityCheck { ok: verdict != crate::Verdict::NotReady, text: head }];
     checks.extend(blockers.into_iter().map(|b| crate::QualityCheck { ok: false, text: format!("Blocker: {b}") }));
+    checks.extend(warns.into_iter().map(|w| crate::QualityCheck { ok: false, text: format!("Review: {w}") }));
     checks.extend(passes.into_iter().map(|p| crate::QualityCheck { ok: true, text: p }));
-    checks.extend(ctx.checks.drain(..));
+    checks.extend(ctx.checks.drain(..).filter(|c| c.ok));
     ctx.checks = checks;
-    ready
+    verdict
 }
 
 #[cfg(test)]

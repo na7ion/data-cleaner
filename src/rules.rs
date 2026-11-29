@@ -46,7 +46,7 @@ impl Bound {
         }
         None
     }
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         format!(
             "{}{}..{}",
             if self.min_exclusive { ">" } else { "" },
@@ -73,6 +73,9 @@ pub(crate) struct Rules {
     pub quarantine_outliers: bool,
     /// (column ncol or "*", value key, replacement)
     pub labels: Vec<(String, String, String)>,
+    /// rule patterns the user set to something other than the default (always applied,
+    /// even when most of a column breaks them)
+    pub user_bounds: std::collections::HashSet<String>,
 }
 
 impl Default for Rules {
@@ -82,8 +85,9 @@ impl Default for Rules {
             source: None,
             date_order: None,
             bounds: vec![
-                b("quantity", Some(0.0), true, None),
-                b("qty", Some(0.0), true, None),
+                // zero is a real quantity (free item, cancelled line); below zero is not, unless it is a return line
+                b("quantity", Some(0.0), false, None),
+                b("qty", Some(0.0), false, None),
                 b("unit_price", Some(0.0), true, None),
                 b("price", Some(0.0), true, None),
                 b("cost", Some(0.0), false, None),
@@ -103,6 +107,7 @@ impl Default for Rules {
             quarantine_master_duplicates: true,
             quarantine_outliers: false,
             labels: vec![],
+            user_bounds: Default::default(),
         }
     }
 }
@@ -195,7 +200,11 @@ impl Rules {
             }
         }
         // a rule from the file replaces the default with the same pattern
+        let defaults = Rules::default().bounds;
         for b in custom_bounds {
+            if !defaults.contains(&b) {
+                r.user_bounds.insert(b.pattern.clone());
+            }
             r.bounds.retain(|x| x.pattern != b.pattern);
             r.bounds.push(b);
         }
@@ -218,8 +227,15 @@ impl Rules {
     /// The rule for a column: exact pattern first, then the longest pattern it contains.
     pub(crate) fn bound_for(&self, column: &str) -> Option<&Bound> {
         let n = crate::ncol(column);
+        // a fraction rule ("discount = 0..1") never covers an amount column by a
+        // partial name match: Discount_Amount holds money, not a fraction
+        let money = ["amount", "amt", "value", "total", "price", "cost", "sum", "revenue"].iter().any(|w| n.contains(w));
         self.bounds.iter().find(|b| b.pattern == n).or_else(|| {
-            self.bounds.iter().filter(|b| b.pattern.len() >= 3 && n.contains(&b.pattern)).max_by_key(|b| b.pattern.len())
+            self.bounds
+                .iter()
+                .filter(|b| b.pattern.len() >= 3 && n.contains(&b.pattern))
+                .filter(|b| !(money && b.max.map(|m| m <= 1.0).unwrap_or(false) && !["amount", "amt", "value", "total", "price", "cost", "sum", "revenue"].iter().any(|w| b.pattern.contains(w))))
+                .max_by_key(|b| b.pattern.len())
         })
     }
 

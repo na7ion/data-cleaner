@@ -16,12 +16,14 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// The table as written, plus data-quality columns when any row has findings:
-/// DQ_Status (Clean / Repaired / Warning / Error), DQ_Issues (problems only)
-/// and DQ_Repairs (what DataPrep filled or corrected).
+/// The table as written, plus data-quality columns: Valid_For_Aggregation,
+/// DQ_Status (Clean / Repaired / Warning / Error), DQ_Issues (problems only) and
+/// DQ_Repairs (what DataPrep filled or corrected). Always present on data tables,
+/// even when every row is clean, so the schema is the same on every refresh and a
+/// DAX filter on Valid_For_Aggregation never breaks.
 pub(crate) fn with_dq_column(t: &Table) -> Table {
     let mut out = t.clone();
-    if t.issues.iter().all(|i| i.is_empty()) {
+    if t.role == crate::Role::Report {
         return out;
     }
     let mut status = Vec::new();
@@ -34,10 +36,9 @@ pub(crate) fn with_dq_column(t: &Table) -> Table {
         problems.push((!p.is_empty()).then(|| p.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")));
         repairs.push((!r.is_empty()).then(|| r.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")));
     }
-    // rows whose amounts must not be summed: outliers, duplicates, mismatches, rule problems
-    if t.role != crate::Role::Report && t.role != crate::Role::Quarantine {
-        let excluded = |s: &String| matches!(s.split([' ', ':']).next().unwrap_or(""), "Outlier" | "Near-duplicate" | "Duplicate" | "Placeholder" | "Rule" | "Quarantined" | "Mismatch" | "Unverified");
-        let ok: Vec<Option<bool>> = t.issues.iter().map(|i| Some(!i.iter().any(excluded))).collect();
+    // rows whose amounts must not be summed (one definition: crate::excluded_from_totals)
+    if t.role != crate::Role::Quarantine {
+        let ok: Vec<Option<bool>> = (0..t.rows()).map(|i| Some(crate::row_valid_for_totals(t, i))).collect();
         out.columns.push(Column { name: "Valid_For_Aggregation".into(), data: ColumnData::Bool(ok) });
     }
     out.columns.push(Column { name: "DQ_Status".into(), data: ColumnData::Text(status) });
@@ -95,7 +96,24 @@ pub(crate) fn parquet(t: &Table, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Text that Excel would run as a formula when the CSV is opened (=HYPERLINK(…),
+/// +1+1, @SUM(…), -2+3, a leading tab) gets a leading apostrophe, so it shows as
+/// text. Plain numbers ("-5", "-12.50") are left alone. The Parquet files keep the
+/// original value.
+fn defuse(s: &str) -> std::borrow::Cow<'_, str> {
+    // '=' '@' tab and CR always start a formula; after '+' or '-' a formula needs a
+    // function name or a link (letters, |, !, ") to do anything — phone numbers like
+    // "+63 917 123 4567" and amounts like "-12.50" stay exactly as they are
+    let risky = match s.chars().next() {
+        Some('=' | '@' | '\t' | '\r') => true,
+        Some('+' | '-') => s[1..].chars().any(|c| c.is_alphabetic() || matches!(c, '|' | '!' | '"')),
+        _ => false,
+    };
+    if risky { std::borrow::Cow::Owned(format!("'{s}")) } else { std::borrow::Cow::Borrowed(s) }
+}
+
 fn esc(s: &str) -> String {
+    let s = &*defuse(s);
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -164,6 +182,32 @@ fn excel_serial(d: chrono::NaiveDateTime) -> f64 {
 
 const EXCEL_MAX_ROWS: usize = 1_048_575;
 
+/// A string that is a plain number Excel can hold exactly: optional minus, at most
+/// 15 digits, optional decimals. No exponents, no leading zeros, no "inf".
+fn plain_number(v: &str) -> Option<f64> {
+    let b = v.strip_prefix('-').unwrap_or(v);
+    let (int, frac) = b.split_once('.').unwrap_or((b, ""));
+    let ok = !int.is_empty()
+        && int.chars().all(|c| c.is_ascii_digit())
+        && frac.chars().all(|c| c.is_ascii_digit())
+        && (int == "0" || !int.starts_with('0'))
+        && int.len() + frac.len() <= 15
+        && !(b.contains('.') && frac.is_empty());
+    if ok { v.parse().ok() } else { None }
+}
+
+/// Excel cells hold at most 32,767 characters: longer text is cut (the CSV and
+/// Parquet files keep the full value) instead of failing the whole export.
+const EXCEL_MAX_CHARS: usize = 32_767;
+fn excel_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().count() <= EXCEL_MAX_CHARS {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let note = " … [cut: Excel cells hold 32,767 characters; the full value is in the CSV]";
+    let keep: String = s.chars().take(EXCEL_MAX_CHARS - note.chars().count()).collect();
+    std::borrow::Cow::Owned(keep + note)
+}
+
 fn text_sheet(wb: &mut rust_xlsxwriter::Workbook, name: &str, header: &[&str], rows: &[Vec<String>], bold: &rust_xlsxwriter::Format) -> Result<()> {
     let ws = wb.add_worksheet();
     ws.set_name(name)?;
@@ -173,13 +217,14 @@ fn text_sheet(wb: &mut rust_xlsxwriter::Workbook, name: &str, header: &[&str], r
     }
     for (r, row) in rows.iter().take(EXCEL_MAX_ROWS).enumerate() {
         for (c, v) in row.iter().enumerate() {
-            let numeric = v.parse::<f64>().ok().filter(|_| !v.starts_with('0') || v == "0" || v.starts_with("0."));
-            match numeric {
+            // counts and plain amounts become numbers; anything else stays text exactly as
+            // written (an 18-digit reference, "1e5", "INF", "0101" must not change)
+            match plain_number(v) {
                 Some(x) => {
                     ws.write_number(r as u32 + 1, c as u16, x)?;
                 }
                 None => {
-                    ws.write_string(r as u32 + 1, c as u16, v)?;
+                    ws.write_string(r as u32 + 1, c as u16, &*excel_text(v))?;
                 }
             }
         }
@@ -260,7 +305,7 @@ pub(crate) fn excel(tables: &[Table], path: &Path, x: &ExcelExtras) -> Result<Ve
                     }
                     ColumnData::Text(v) => {
                         if let Some(s) = &v[i] {
-                            ws.write_string(r, c, s)?;
+                            ws.write_string(r, c, &*excel_text(s))?;
                         }
                     }
                 }

@@ -174,6 +174,22 @@ pub(crate) fn convert_column(
     }
     let threshold: f64 = if ctx.opts.coerce_mostly_numeric { 0.95 } else { 1.0 };
 
+    // ---- identifiers: an ID/code/SKU column holding any code that isn't a plain
+    // number ("AB-12", "0101") stays text, every value kept exactly as written —
+    // coercing it to numbers would blank those codes and break relationships
+    if crate::quality::id_like_name(name) {
+        let code_like = cells.iter().any(|c| match c {
+            Cell::Text(s) => {
+                let s = s.trim();
+                !s.is_empty() && (parse::parse_number(s, false).is_none() || (s.len() > 1 && s.starts_with('0')) || s.contains(['.', ',', '$', '%']))
+            }
+            _ => false,
+        });
+        if code_like {
+            return text_column(name, &cells, ctx);
+        }
+    }
+
     // ---- dates
     if nonnull_real > 0 {
         if let Some(mut res) = parse::resolve_dates(&cells, ctx.opts.date_order == crate::DateOrder::DayFirst) {
@@ -232,7 +248,17 @@ pub(crate) fn convert_column(
                         ));
                     }
                 }
-                let has_time = res.values.iter().flatten().any(|d| d.time().num_seconds_from_midnight() != 0);
+                // a date column becomes date-time only when times are common in it; one stray
+                // "2026-04-05 13:45" keeps the column a Date (that time is flagged, not lost)
+                let timed: Vec<usize> = (0..n).filter(|&i| res.values[i].map(|d| d.time().num_seconds_from_midnight() != 0).unwrap_or(false)).collect();
+                let dated = res.values.iter().flatten().count();
+                let has_time = !timed.is_empty() && timed.len() * 10 >= dated;
+                if !has_time {
+                    for &i in &timed {
+                        let d = res.values[i].unwrap();
+                        issues[i].push(format!("Truncated {name}: '{}' kept as the date {} (the rest of the column has no times)", cells[i].label(), d.date()));
+                    }
+                }
                 return plain(if has_time {
                     ColumnData::DateTime(res.values)
                 } else {
@@ -407,10 +433,16 @@ pub(crate) fn convert_column(
         return plain(ColumnData::Text(clocks.iter().map(|t| t.map(|t| t.format("%H:%M").to_string())).collect()));
     }
 
-    // ---- text; restore leading zeros of codes typed as numbers (0101 → 101)
+    text_column(name, &cells, ctx)
+}
+
+/// A text column. Codes Excel stored as numbers lose their leading zeros (0101 →
+/// 101): when the column's text codes share one zero-padded width, those numbers get
+/// it back. Text the user typed is never changed.
+fn text_column(name: &str, cells: &[Cell], ctx: &mut Ctx) -> Converted {
     let mut labels: Vec<Option<String>> = cells.iter().map(|c| if c.is_null() { None } else { Some(c.label()) }).collect();
     let mut widths: HashMap<usize, usize> = HashMap::new();
-    for c in &cells {
+    for c in cells {
         if let Cell::Text(s) = c {
             if s.len() > 1 && s.starts_with('0') && s.chars().all(|ch| ch.is_ascii_digit()) {
                 *widths.entry(s.len()).or_default() += 1;

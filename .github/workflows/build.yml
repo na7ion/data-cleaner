@@ -6,26 +6,28 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# read-only by default; only the release job (tags only) can write
 permissions:
-  contents: write   # needed only to attach the .exe to a Release when you push a v* tag
+  contents: read
 
+# actions are pinned to commits (the tag they were taken from is in the comment)
 jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.91.0   # keep in sync with rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@0e58746831d1ffcee8fcebf0aebabfaf3d5a88be # 1.91.0, keep in sync with rust-toolchain.toml
 
       - name: Cache build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run tests
-        run: cargo test --release -- --nocapture
+        run: cargo test --release --locked -- --nocapture
 
       - name: Build DataPrep.exe
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package
         shell: pwsh
@@ -34,15 +36,52 @@ jobs:
           Copy-Item target/release/DataPrep.exe dist/
           Copy-Item docs/HOW-TO-USE.md dist/
           Compress-Archive -Path dist/* -DestinationPath DataPrep-windows.zip -Force
+          $h = (Get-FileHash DataPrep-windows.zip -Algorithm SHA256).Hash.ToLower()
+          "$h  DataPrep-windows.zip" | Out-File -Encoding ascii DataPrep-windows.zip.sha256
+          $e = (Get-FileHash dist/DataPrep.exe -Algorithm SHA256).Hash.ToLower()
+          "$e  DataPrep.exe" | Out-File -Encoding ascii dist/DataPrep.exe.sha256
 
       - name: Upload build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: DataPrep-windows
           path: dist/
 
-      - name: Attach to Release (tags only)
+      - name: Upload release files
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          files: DataPrep-windows.zip
+          name: release-zip
+          path: |
+            DataPrep-windows.zip
+            DataPrep-windows.zip.sha256
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@0e58746831d1ffcee8fcebf0aebabfaf3d5a88be # 1.91.0
+      - name: Cache cargo-audit
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Known vulnerabilities in dependencies (ignores are explained in .cargo/audit.toml)
+        run: |
+          cargo install cargo-audit --locked --version 0.23.0
+          cargo audit
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, audit]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # attach the .exe zip and its checksum to the Release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-zip
+      - name: Attach to Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: |
+            DataPrep-windows.zip
+            DataPrep-windows.zip.sha256

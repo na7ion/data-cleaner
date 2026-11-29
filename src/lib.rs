@@ -67,6 +67,8 @@ pub struct SheetMeta {
     pub rows: usize,
     pub cols: usize,
     pub kind: SheetKind,
+    /// why the sheet could not be read (too large, damaged); it is then listed as empty
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,8 +119,11 @@ pub struct Options {
     pub write_excel: bool,
     /// Also put every output file into one <file>_PowerBI.zip in the output folder.
     pub write_zip: bool,
-    /// Hide all real values in the Claude prompt (patterns / ranges only).
+    /// Hide all real values in the Claude prompt (patterns / ranges only), even categories.
     pub strict_privacy: bool,
+    /// Also show example values of text columns that aren't clearly safe categories
+    /// (off: only columns named like Region, Status, Category… show their values).
+    pub show_values: bool,
 }
 
 impl Default for Options {
@@ -143,6 +148,7 @@ impl Default for Options {
             write_excel: true,
             write_zip: true,
             strict_privacy: false,
+            show_values: false,
         }
     }
 }
@@ -191,6 +197,17 @@ pub struct Mapping {
     pub rule: String,
 }
 
+/// The final verdict on a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// nothing left to review
+    Ready,
+    /// safe to load; listed rows or columns should be reviewed
+    ReadyWithWarnings,
+    /// totals would be wrong; the blockers must be fixed first
+    NotReady,
+}
+
 #[derive(Clone, Debug)]
 pub struct RunResult {
     pub out_dir: PathBuf,
@@ -211,8 +228,10 @@ pub struct RunResult {
     pub removed_rows: usize,
     /// rows moved to *_quarantine tables (kept with reasons)
     pub quarantined_rows: usize,
-    /// the clean tables passed the final validation stage
+    /// the clean tables can be loaded: verdict is Ready or ReadyWithWarnings
     pub production_ready: bool,
+    /// READY / READY WITH WARNINGS / NOT READY (see quality::production_check)
+    pub verdict: Verdict,
     pub prompt: String,
     pub files: Vec<PathBuf>,
 }
@@ -285,6 +304,10 @@ pub(crate) struct Ctx {
     pub colnames: Vec<(String, String, String)>,
     /// (sheet, data rows below the header) for the before/after summary
     pub rows_in: Vec<(String, usize)>,
+    /// tables where most rows would have been quarantined, so nothing was moved
+    pub quarantine_stopped: Vec<String>,
+    /// amounts that could not be converted to the base currency: (table, column, rows)
+    pub unconverted: Vec<(String, String, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -315,6 +338,8 @@ impl Ctx {
             changes: vec![],
             colnames: vec![],
             rows_in: vec![],
+            quarantine_stopped: vec![],
+            unconverted: vec![],
         }
     }
     pub(crate) fn applied(&mut self, what: &str, n: usize) {
@@ -540,6 +565,40 @@ impl Severity {
 }
 
 /// Findings start with their type: "Filled Category: …", "Orphan CustomerID: …".
+/// Does this finding make the row's amounts unsafe to add up? (→ Valid_For_Aggregation
+/// = FALSE.) Yes when the amount itself is wrong or the row is a duplicate. No when
+/// only a descriptive field is (an orphan CustomerID, an unreadable date): the amount
+/// is still real and leaving it out would understate the totals — those rows keep
+/// DQ_Status Error / Warning instead.
+pub(crate) fn excluded_from_totals(s: &str) -> bool {
+    let (head, _) = s.split_once(':').unwrap_or((s, ""));
+    let mut w = head.splitn(2, ' ');
+    let kind = w.next().unwrap_or("");
+    let column = w.next().unwrap_or("");
+    match kind {
+        "Outlier" | "Near-duplicate" | "Duplicate" | "Placeholder" | "Rule" | "Quarantined" | "Mismatch" | "Unverified" => true,
+        "Missing" if column.starts_with("rate ") => true,
+        "Invalid" | "Missing" | "Ambiguous" => crate::quality::measure_like(column),
+        _ => false,
+    }
+}
+
+/// Row-level Valid_For_Aggregation: no finding excludes it. A Missing / Invalid /
+/// Ambiguous measure only excludes the row while that value is still blank — once
+/// it was filled or recomputed (DQ_Repairs), the amount is usable again.
+pub(crate) fn row_valid_for_totals(t: &Table, i: usize) -> bool {
+    !t.issues[i].iter().any(|s| {
+        if !excluded_from_totals(s) {
+            return false;
+        }
+        let head = s.split(':').next().unwrap_or("");
+        match head.split_once(' ') {
+            Some(("Invalid" | "Missing" | "Ambiguous", col)) if !col.starts_with("rate ") => t.columns.iter().find(|c| c.name == col).map(|c| c.data.is_null(i)).unwrap_or(true),
+            _ => true,
+        }
+    })
+}
+
 pub(crate) fn severity(s: &str) -> Severity {
     match s.split([' ', ':']).next().unwrap_or("") {
         "Filled" | "Rescaled" | "Corrected" | "Blanked" | "Deduplicated" => Severity::Repair,
@@ -592,6 +651,87 @@ pub fn is_supported(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| SUPPORTED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+/// Most cells a sheet may span (rows × columns from A1 to its last cell). A real
+/// table of 1,000,000 rows × 50 columns fits; a stray cell at XFD1048576 (17
+/// billion cells) does not — reading that would need hundreds of GB and crash the
+/// app before any error could be shown.
+const MAX_SHEET_CELLS: u64 = 50_000_000;
+
+/// For .xlsx/.xlsm: find the sheet's last row and column by scanning its XML for
+/// cell references, before anything is loaded, and refuse sheets that are too large.
+fn guard_sheet_size(file: &Path, sheet: &str) -> Result<()> {
+    let ext = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "xlsx" | "xlsm") {
+        return Ok(());
+    }
+    let Ok(f) = std::fs::File::open(file) else { return Ok(()) };
+    let Ok(mut z) = zip::ZipArchive::new(std::io::BufReader::new(f)) else { return Ok(()) };
+    let read_small = |z: &mut zip::ZipArchive<std::io::BufReader<std::fs::File>>, n: &str| -> Option<String> {
+        use std::io::Read;
+        let mut s = String::new();
+        z.by_name(n).ok()?.take(64 << 20).read_to_string(&mut s).ok()?;
+        Some(s)
+    };
+    let (Some(wbx), Some(rels)) = (read_small(&mut z, "xl/workbook.xml"), read_small(&mut z, "xl/_rels/workbook.xml.rels")) else { return Ok(()) };
+    let attr = |tag: &str, a: &str| -> Option<String> {
+        // `tag` starts right after "<sheet " — the first attribute has no space before it
+        let tag = format!(" {tag}");
+        let i = tag.find(&format!(" {a}=\""))? + a.len() + 3;
+        Some(tag[i..].split('"').next()?.to_string())
+    };
+    let unescape = |s: &str| s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'");
+    let Some(rid) = wbx.split("<sheet ").skip(1).find(|t| attr(t, "name").map(|n| unescape(&n) == sheet).unwrap_or(false)).and_then(|t| attr(t, "r:id")) else { return Ok(()) };
+    let Some(target) = rels.split("<Relationship ").skip(1).find(|t| attr(t, "Id").as_deref() == Some(rid.as_str())).and_then(|t| attr(t, "Target")) else { return Ok(()) };
+    let path = if let Some(p) = target.strip_prefix('/') { p.to_string() } else { format!("xl/{target}") };
+    let Ok(entry) = z.by_name(&path) else { return Ok(()) };
+    // stream the sheet XML: every r="B12" (cell) or r="12" (row) reference
+    use std::io::Read;
+    let mut rd = std::io::BufReader::new(entry);
+    let (mut max_row, mut max_col) = (0u64, 0u64);
+    let mut buf = vec![0u8; 1 << 20];
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        let k = rd.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        let mut chunk = std::mem::take(&mut carry);
+        chunk.extend_from_slice(&buf[..k]);
+        let mut i = 0;
+        while let Some(p) = chunk[i..].windows(4).position(|w| w == b" r=\"") {
+            let s = i + p + 4;
+            let end = match chunk[s..].iter().position(|&b| b == b'"') {
+                Some(e) => s + e,
+                None => break, // reference split across chunks: finish it in the next one
+            };
+            let r = &chunk[s..end];
+            let letters = r.iter().take_while(|b| b.is_ascii_uppercase()).count();
+            if letters <= 3 && r[letters..].iter().all(|b| b.is_ascii_digit()) && letters < r.len() {
+                let col = r[..letters].iter().fold(0u64, |a, &b| a * 26 + (b - b'A' + 1) as u64);
+                let row: u64 = std::str::from_utf8(&r[letters..]).ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                max_row = max_row.max(row);
+                max_col = max_col.max(col);
+            }
+            i = end;
+        }
+        let keep_from = chunk.len().saturating_sub(64).max(i);
+        carry = chunk[keep_from..].to_vec();
+    }
+    let cells = max_row * max_col.max(1);
+    if cells > MAX_SHEET_CELLS {
+        let mut col = String::new();
+        let mut c = max_col;
+        while c > 0 {
+            col.insert(0, (b'A' + ((c - 1) % 26) as u8) as char);
+            c = (c - 1) / 26;
+        }
+        return Err(anyhow!(
+            "Sheet '{sheet}' reaches cell {col}{max_row} ({cells} cells), which is too large to load safely. There is probably a stray value or formatting far below or to the right of the data: in Excel, delete the empty rows and columns after your table (or copy the table to a new sheet), save, and try again."
+        ));
+    }
+    Ok(())
 }
 
 fn open(path: &Path) -> Result<Workbook> {
@@ -664,6 +804,7 @@ fn load_sheet(wb: &mut Workbook, file: &Path, name: &str, opts: &Options) -> Res
         Sheets::Xlsx(x) => x.merge_cells_by_sheet_name(name).unwrap_or_default(),
         _ => Vec::new(),
     };
+    guard_sheet_size(file, name)?;
     let range = wb
         .worksheet_range(name)
         .map_err(|e| anyhow!("Could not read sheet '{name}': {e}"))?;
@@ -964,9 +1105,9 @@ pub fn list_sheets(path: &Path) -> Result<Vec<SheetMeta>> {
                     Kind::Table(_) => SheetKind::Table,
                     Kind::Report(..) => SheetKind::Report,
                 };
-                out.push(SheetMeta { name, rows: s.grid.len(), cols: s.width, kind });
+                out.push(SheetMeta { name, rows: s.grid.len(), cols: s.width, kind, problem: None });
             }
-            Err(_) => out.push(SheetMeta { name, rows: 0, cols: 0, kind: SheetKind::Empty }),
+            Err(e) => out.push(SheetMeta { name, rows: 0, cols: 0, kind: SheetKind::Empty, problem: Some(format!("{e:#}")) }),
         }
     }
     Ok(out)
@@ -1237,12 +1378,63 @@ fn build_tables(raws: Vec<RawTable>, ctx: &mut Ctx) -> Vec<Table> {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// Lists the files the last run wrote, so the next run into the same folder can
+/// remove exactly those (a Power BI folder connection would otherwise load an old
+/// _quarantine table next to the new ones). Files you put there yourself
+/// (dataprep_rules.ini, custom_mappings.csv, anything else) are never touched.
+const MANIFEST: &str = "dataprep_manifest.txt";
+const FAILED_NOTE: &str = "DATAPREP_FAILED.txt";
+
+fn remove_previous_outputs(out_dir: &Path) {
+    let Ok(m) = std::fs::read_to_string(out_dir.join(MANIFEST)) else { return };
+    for name in m.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        // only plain file names inside this folder, never paths elsewhere
+        if name.contains(['/', '\\']) || name.starts_with('.') || matches!(name, "dataprep_rules.ini" | "custom_mappings.csv") {
+            continue;
+        }
+        let p = out_dir.join(name);
+        if p.is_file() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let _ = std::fs::remove_file(out_dir.join(MANIFEST));
+}
+
 pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &Path) -> Result<RunResult> {
     if sheets.is_empty() {
         return Err(anyhow!("No sheets selected."));
     }
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("Could not create output folder {}", out_dir.display()))?;
+    remove_previous_outputs(out_dir);
+    let _ = std::fs::remove_file(out_dir.join(FAILED_NOTE));
+    let before: HashSet<std::ffi::OsString> = std::fs::read_dir(out_dir).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+    match run_inner(sheets, opts, pctx, out_dir) {
+        Ok(res) => {
+            let mut m = String::from("# Files written by DataPrep's last run. The next run into this folder deletes them first.\n");
+            for f in &res.files {
+                if let Some(n) = f.file_name() {
+                    m.push_str(&n.to_string_lossy());
+                    m.push('\n');
+                }
+            }
+            std::fs::write(out_dir.join(MANIFEST), m)?;
+            Ok(res)
+        }
+        Err(e) => {
+            // never leave half a result that looks complete: remove what this run wrote
+            if let Ok(d) = std::fs::read_dir(out_dir) {
+                for f in d.flatten().filter(|f| !before.contains(&f.file_name()) && f.path().is_file()) {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+            let _ = std::fs::write(out_dir.join(FAILED_NOTE), format!("DataPrep stopped before finishing, so no output files were kept.\n\nReason: {e:#}\n"));
+            Err(e)
+        }
+    }
+}
+
+fn run_inner(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &Path) -> Result<RunResult> {
     let mut ctx = Ctx::new(opts.clone());
     let custom_path = out_dir.join("custom_mappings.csv");
     ctx.custom = aliases::load_custom(&custom_path);
@@ -1348,7 +1540,8 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     quality::drop_blank_columns(&mut tables, &mut ctx);
     pivot::reconcile(&tables, &mut ctx);
     quality::final_checks(&tables, &mut ctx);
-    let production_ready = quality::production_check(&tables, &mut ctx);
+    let verdict = quality::production_check(&tables, &mut ctx);
+    let production_ready = verdict != Verdict::NotReady;
 
     // every changed cell, with its old value and the reason
     let rule_of: HashMap<(&str, &str, &str), &str> = ctx.mappings.iter().map(|m| ((m.table.as_str(), m.column.as_str(), m.from.as_str()), m.rule.as_str())).collect();
@@ -1455,6 +1648,7 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
         removed_rows: ba.removed,
         quarantined_rows: ba.quarantined,
         production_ready,
+        verdict,
         prompt,
         files,
     };

@@ -1,0 +1,9 @@
+# cargo audit settings (CI runs `cargo audit`; any advisory not listed here fails the build).
+# Each ignore says why the advisory does not apply to DataPrep. Review them when upgrading.
+[advisories]
+ignore = [
+    # quick-xml 0.30 comes only from the Linux accessibility stack (accesskit_unix via egui-winit).
+    # The GUI is built for Windows only, and Excel files are read by calamine with quick-xml 0.41+.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]
