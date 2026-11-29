@@ -1,0 +1,31 @@
+[package]
+name = "dataprep"
+version = "1.0.0"
+edition = "2021"
+description = "Clean multi-sheet Excel files into Power BI-ready Parquet + a privacy-safe schema prompt for Claude"
+
+[lib]
+name = "dataprep"
+path = "src/lib.rs"
+
+[[bin]]
+name = "DataPrep"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+calamine = { version = "0.26", features = ["dates"] }
+arrow-array = "54"
+arrow-schema = "54"
+parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
+rfd = "0.15"
+
+[dev-dependencies]
+rust_xlsxwriter = "0.80"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,48 @@
+name: Build DataPrep
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed only to attach the .exe to a Release when you push a v* tag
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --release -- --nocapture
+
+      - name: Build DataPrep.exe
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/DataPrep.exe dist/
+          Copy-Item docs/HOW-TO-USE.md dist/
+          Compress-Archive -Path dist/* -DestinationPath DataPrep-windows.zip -Force
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: DataPrep-windows
+          path: dist/
+
+      - name: Attach to Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: DataPrep-windows.zip

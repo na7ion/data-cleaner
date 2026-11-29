@@ -1,0 +1,7 @@
+# Link the C runtime statically so DataPrep.exe runs on any Windows 10/11 PC
+# without installing the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]
