@@ -274,6 +274,8 @@ impl eframe::App for App {
                                 ui.end_row();
                                 ui.checkbox(&mut self.opts.write_csv, "Also save a CSV copy (opens in Excel)");
                                 ui.end_row();
+                                ui.checkbox(&mut self.opts.write_zip, "Also put everything in one .zip file (to send or archive)");
+                                ui.end_row();
                                 ui.horizontal(|ui| {
                                     ui.label("Text dates like 03/04/2026 mean:");
                                     egui::ComboBox::from_id_salt("datefmt")
@@ -341,6 +343,10 @@ impl eframe::App for App {
                     ui.add_space(10.0);
                     ui.separator();
                     ui.label(RichText::new("✅ Done! Your Power BI-ready files are saved.").size(18.0).strong().color(OK));
+                    let zip = res.files.iter().find(|f| f.extension().map(|e| e == "zip").unwrap_or(false)).cloned();
+                    if let Some(z) = &zip {
+                        ui.label(format!("📦 Everything is also in one file: {}", z.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+                    }
                     for t in &res.tables {
                         ui.label(format!("• {} — {}, {} rows, {} columns", t.file_name, t.role, t.rows, t.profiles.len()));
                     }
@@ -381,6 +387,11 @@ impl eframe::App for App {
                         }
                         if ui.button("📁  Open output folder").clicked() {
                             open_in_explorer(&res.out_dir);
+                        }
+                        if let Some(z) = &zip {
+                            if ui.button("📦  Show the .zip").clicked() {
+                                let _ = std::process::Command::new("explorer").arg(format!("/select,{}", z.display())).spawn();
+                            }
                         }
                         if let Some(x) = res.files.iter().find(|f| f.extension().map(|e| e == "xlsx").unwrap_or(false)) {
                             if ui.button("📊  Open Excel workbook").clicked() {

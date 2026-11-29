@@ -20,6 +20,7 @@ arrow-array = "54"
 arrow-schema = "54"
 parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
 rust_xlsxwriter = "0.80"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # GUI (Windows only, so the cleaning engine can also be built and tested on Linux)
 [target.'cfg(windows)'.dependencies]

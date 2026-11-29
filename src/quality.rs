@@ -1248,7 +1248,7 @@ pub(crate) fn drop_blank_columns(tables: &mut [Table], ctx: &mut Ctx) {
 
 /// Column names that should hold numbers: "Revenue", "UnitPrice", "Total_Sales"
 /// (but not "SalesRep" or "ProductName").
-fn measure_like(name: &str) -> bool {
+pub(crate) fn measure_like(name: &str) -> bool {
     let n = ncol(name);
     ["revenue", "amount", "price", "cost", "quantity", "qty", "sales", "discount", "profit", "total", "units"]
         .iter()

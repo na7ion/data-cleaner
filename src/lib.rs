@@ -115,6 +115,8 @@ pub struct Options {
     pub write_csv: bool,
     /// Also write one .xlsx workbook with every table plus Summary / Exceptions / Changes sheets.
     pub write_excel: bool,
+    /// Also put every output file into one <file>_PowerBI.zip in the output folder.
+    pub write_zip: bool,
     /// Hide all real values in the Claude prompt (patterns / ranges only).
     pub strict_privacy: bool,
 }
@@ -139,6 +141,7 @@ impl Default for Options {
             date_order: rules::DateOrder::Auto,
             write_csv: true,
             write_excel: true,
+            write_zip: true,
             strict_privacy: false,
         }
     }
@@ -1461,6 +1464,12 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     std::fs::write(&summary_path, report::build_summary_md(&res, &ctx) + &report::before_after_md(&ba))?;
     res.files.push(prompt_path);
     res.files.push(summary_path);
+    if opts.write_zip {
+        let stem = sheets[0].file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "data".into());
+        let p = out_dir.join(format!("{stem}_PowerBI.zip"));
+        write::zip_files(&res.files, out_dir, &p)?;
+        res.files.push(p);
+    }
     Ok(res)
 }
 

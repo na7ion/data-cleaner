@@ -316,3 +316,27 @@ pub(crate) fn colnames(c: &[(String, String, String)], path: &Path) -> Result<()
 pub(crate) fn summary_csv(header: &[&str], rows: &[Vec<String>], path: &Path) -> Result<()> {
     csv_rows(path, header, rows.iter().cloned())
 }
+
+/// Every output file in one zip (paths relative to the output folder), so the
+/// result can be handed on or loaded as a single file. Written to a temporary
+/// name first, so a failed run never leaves a half-written zip behind.
+pub(crate) fn zip_files(files: &[std::path::PathBuf], out_dir: &Path, path: &Path) -> Result<()> {
+    let tmp = path.with_extension("zip.part");
+    {
+        let f = File::create(&tmp).with_context(|| format!("Could not create {} — is it open?", tmp.display()))?;
+        let mut z = zip::ZipWriter::new(BufWriter::new(f));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut seen = std::collections::HashSet::new();
+        for p in files {
+            let name = p.strip_prefix(out_dir).unwrap_or(p).to_string_lossy().replace('\\', "/");
+            if !seen.insert(name.clone()) || !p.is_file() {
+                continue;
+            }
+            z.start_file(name, opts)?;
+            std::io::copy(&mut File::open(p)?, &mut z)?;
+        }
+        z.finish()?.flush()?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("Could not save {} — is it open?", path.display()))?;
+    Ok(())
+}

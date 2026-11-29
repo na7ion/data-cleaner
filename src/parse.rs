@@ -74,6 +74,15 @@ fn normalize_separators(t: &str, dc_locale: bool) -> Option<(String, bool)> {
     }
 }
 
+/// "15,000-20,000", "2,000 – 10,000", "$100 to $200": two numbers written as a range.
+pub(crate) fn is_number_range(s: &str) -> bool {
+    let t = s.trim().replace(" to ", "-").replace(['–', '—'], "-");
+    match t.split_once('-') {
+        Some((a, b)) if !a.trim().is_empty() => parse_number(a, false).is_some() && parse_number(b, false).is_some(),
+        _ => false,
+    }
+}
+
 /// Parse "$1,234.50", "USD 1078.42", "834.46 USD", "210,22", "(300)", "15%",
 /// "10.0 %", "1.234,56". Leading-zero codes ("00123") are not numbers.
 pub(crate) fn parse_number(s: &str, dc_locale: bool) -> Option<Num> {
@@ -574,6 +583,13 @@ mod tests {
         assert_eq!(n("+EUR 5"), Some(5.0));
         assert_eq!(n("USD -12.5"), Some(-12.5));
         assert_eq!(n("-USDX 5"), None);
+        assert_eq!(n("15,000-20,000"), None, "a range is not one number");
+        for r in ["15,000-20,000", "2,000 – 10,000", "$100 to $200"] {
+            assert!(is_number_range(r), "{r}");
+        }
+        for r in ["-500", "For dispose", "2024-05", "SO-1001"] {
+            assert!(!is_number_range(r), "{r}");
+        }
         assert_eq!(n("(200)"), Some(-200.0));
         assert_eq!(n("12.5%"), Some(0.125));
         assert_eq!(n("10.0 %"), Some(0.1));

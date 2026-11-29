@@ -116,6 +116,10 @@ pub(crate) fn typed_table(
             currency_from.push((out.len(), final_name.clone()));
             out.push(Column { name: nm, data });
         }
+        if let Some((nname, data)) = conv.note {
+            let nm = crate::unique_name(&nname, &mut taken);
+            out.push(Column { name: nm, data });
+        }
     }
     for (ename, vals) in extra {
         let nm = crate::unique_name(&ename, &mut taken);
@@ -139,10 +143,12 @@ pub(crate) struct Converted {
     pub data: ColumnData,
     pub rename: Option<String>,
     pub extra: Option<(String, ColumnData)>,
+    /// the original text of values that couldn't be converted ("For dispose", "15,000-20,000")
+    pub note: Option<(String, ColumnData)>,
 }
 
 fn plain(data: ColumnData) -> Converted {
-    Converted { data, rename: None, extra: None }
+    Converted { data, rename: None, extra: None, note: None }
 }
 
 fn yes_no(s: &str) -> Option<bool> {
@@ -274,12 +280,24 @@ pub(crate) fn convert_column(
         .collect();
     let ok = parsed.iter().flatten().count();
     let numeric = ok > 0 && ok as f64 >= threshold * nonnull_real as f64 && (ok == nonnull_real || nonnull_real >= 20);
-    if numeric {
+    // an amount-named column (price, cost, total…) that is mostly numbers converts even when
+    // part of it is notes or ranges ("For dispose", "15,000-20,000"): those are blanked in the
+    // number column, flagged, and kept word for word in a <column>_Note column
+    let with_notes = !numeric && threshold < 1.0 && crate::quality::measure_like(name) && nonnull_real >= 10 && ok * 2 >= nonnull_real;
+    if numeric || with_notes {
         let mut failed = 0;
+        let note_name = format!("{name}_Note");
+        let mut note: Vec<Option<String>> = vec![None; n];
         for i in 0..n {
             if !cells[i].is_null() && !is_na(&cells[i]) && parsed[i].is_none() {
                 let raw = cells[i].label();
-                issues[i].push(format!("Invalid {name}: '{raw}' is not a number"));
+                if with_notes {
+                    note[i] = Some(raw.clone());
+                    let what = if parse::is_number_range(&raw) { "a range, not one number" } else { "not a number" };
+                    issues[i].push(format!("Invalid {name}: '{raw}' is {what} — left blank, kept in {note_name}"));
+                } else {
+                    issues[i].push(format!("Invalid {name}: '{raw}' is not a number"));
+                }
                 reject(ctx, table, &origin[i], name, raw, "not a number");
                 failed += 1;
             }
@@ -289,6 +307,11 @@ pub(crate) fn convert_column(
                 "Column '{name}': {failed} value(s) are not numbers — blanked and listed in rejected_values.csv."
             ));
         }
+        let note = with_notes.then(|| {
+            ctx.warnings.push(format!("{table}.{name}: {failed} value(s) are notes or ranges, not numbers — left blank in {name} and kept as text in {note_name}."));
+            ctx.applied("Notes and ranges in number columns moved to a _Note column", failed);
+            (note_name.clone(), ColumnData::Text(note))
+        });
         let from_text = cells.iter().zip(&parsed).filter(|(c, p)| matches!(c, Cell::Text(_)) && p.is_some()).count();
         let dcs = parsed.iter().flatten().filter(|p| p.decimal_comma).count();
         if from_text > 0 {
@@ -369,7 +392,7 @@ pub(crate) fn convert_column(
         } else {
             ColumnData::Float(vals)
         };
-        return Converted { data, rename: None, extra };
+        return Converted { data, rename: None, extra, note };
     }
 
     // ---- clock times ("8:05 AM", "17:12") → "HH:MM"
@@ -511,7 +534,7 @@ fn convert_units(
     } else {
         ColumnData::Float(vals)
     };
-    Some(Converted { data, rename, extra: None })
+    Some(Converted { data, rename, extra: None, note: None })
 }
 
 /// "php", "₱", "PHP " → "PHP"; "$", "US$" → "USD"; unknown text kept as written.

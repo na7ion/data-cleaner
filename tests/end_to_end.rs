@@ -410,3 +410,63 @@ fn return_lines() -> R {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// A price column with notes and ranges ("For dispose", "15,000-20,000") still
+/// becomes a number column; the text is kept in <column>_Note. Every output
+/// file is also in one <file>_PowerBI.zip.
+#[test]
+fn notes_in_number_columns_and_zip() -> R {
+    let dir = std::env::temp_dir().join(format!("dataprep_notes_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let xlsx = dir.join("assets.xlsx");
+    {
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("Assets")?;
+        ws.write_string(0, 0, "Asset_ID")?;
+        ws.write_string(0, 1, "Brand")?;
+        ws.write_string(0, 2, "Market price")?;
+        for i in 0..20u32 {
+            ws.write_string(i + 1, 0, format!("AST-{:03}", i + 1))?;
+            ws.write_string(i + 1, 1, if i % 2 == 0 { "Lenovo" } else { "Acer" })?;
+            match i {
+                0..=11 => { ws.write_number(i + 1, 2, 15000.0 + 500.0 * i as f64)?; }
+                12..=15 => { ws.write_string(i + 1, 2, "For dispose")?; }
+                16..=18 => { ws.write_string(i + 1, 2, "15,000-20,000")?; }
+                _ => {}
+            }
+        }
+        wb.save(&xlsx)?;
+    }
+    let refs = vec![SheetRef { file: xlsx.clone(), sheet: "Assets".into() }];
+    let out = dir.join("out");
+    let res = run(&refs, &Options::default(), &PromptContext::default(), &out)?;
+    let t = "cleaned_data";
+    assert_ne!(profile(&res, t, "Market_price").type_label, "Text", "the price column is numeric");
+    assert!(!res.checks.iter().any(|c| !c.ok && c.text.contains("Market_price should hold numbers")), "no text-measure blocker");
+    let csv = std::fs::read_to_string(out.join("cleaned_data.csv"))?;
+    let header = csv.lines().next().unwrap();
+    assert!(header.contains("Market_price_Note"), "{header}");
+    assert!(csv.matches("For dispose").count() >= 4, "notes kept as text");
+    assert!(csv.contains("a range, not one number"));
+    let rejected = std::fs::read_to_string(out.join("rejected_values.csv"))?;
+    assert_eq!(rejected.lines().count(), 1 + 7, "every note and range is listed in rejected_values.csv");
+
+    // one zip with every output file
+    let zp = out.join("assets_PowerBI.zip");
+    assert!(res.files.contains(&zp));
+    let mut z = zip::ZipArchive::new(File::open(&zp)?)?;
+    let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().to_string()).collect();
+    for f in ["cleaned_data.parquet", "cleaned_data.csv", "claude_prompt.md", "assets_cleaned.xlsx", "rejected_values.csv"] {
+        assert!(names.iter().any(|n| n == f), "{f} missing from zip: {names:?}");
+    }
+    assert!(!names.iter().any(|n| n.ends_with(".zip")), "the zip doesn't contain itself");
+
+    // option off: no zip
+    let out2 = dir.join("out_nozip");
+    run(&refs, &Options { write_zip: false, ..Options::default() }, &PromptContext::default(), &out2)?;
+    assert!(!out2.join("assets_PowerBI.zip").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

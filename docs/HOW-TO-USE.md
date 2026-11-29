@@ -21,6 +21,7 @@ The files are saved in a **PowerBI_Ready** folder next to your Excel file:
 
 | File | What it is |
 |---|---|
+| `<YourFile>_PowerBI.zip` | **Everything below in one file**, to send, attach or archive. Click **📦 Show the .zip** in the app. (Untick *Also put everything in one .zip file* under *More options* to skip it.) |
 | `<YourFile>_cleaned.xlsx` | **Start here.** One workbook: a *Summary* sheet (before/after), one sheet per cleaned table, plus *Exceptions*, *Removed_Rows*, *Changes*, *Label_Changes* and *Column_Names* |
 | `<Sheet>.parquet` | One file per table. Load these into Power BI. Sheets with the same columns (Jan, Feb, Mar…) are combined into one. |
 | `<Sheet>.csv` | The same data as CSV |
@@ -65,6 +66,10 @@ In Power BI, click **Refresh**.
 ## What DataPrep fixes automatically
 - Report titles above the headers, blank rows, Total / Subtotal rows (including "Europe Total")
 - Numbers stored as text: `$1,200.50`, `USD 1078.42`, `-USD 413.16`, `210,22`, `(300)`, `15%`
+- Notes and ranges in a number column (`Market price` holding `For dispose` or `15,000-20,000`):
+  if at least half the column is numbers, it becomes a number column. The notes and ranges are left
+  blank there, flagged, listed in `rejected_values.csv`, and kept word for word in a new
+  `<column>_Note` column (e.g. `Market_price_Note`).
 - Dates in mixed formats (`2024.09.27`, `July 07, 2024`, `06-12-2023`, `08-Jan-22`, real Excel dates).
   The day/month order is worked out from the data.
 - Percent written two ways in one column (`10` and `0.10`)
