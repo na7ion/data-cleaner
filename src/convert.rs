@@ -60,15 +60,22 @@ pub(crate) fn typed_table(
     let mut issues = vec![Vec::new(); n];
     let mut out = Vec::new();
     let mut taken: std::collections::HashSet<String> = columns.iter().map(|c| c.to_lowercase()).collect();
+    let mut before: HashMap<String, (usize, usize)> = HashMap::new();
     for (cname, cells) in columns.into_iter().zip(cols_cells) {
+        let filled = cells.iter().filter(|c| !c.is_null()).count();
+        let distinct = cells.iter().filter(|c| !c.is_null()).map(|c| c.label()).collect::<std::collections::HashSet<_>>().len();
         let conv = convert_column(&name, &cname, cells, &origin, &mut issues, ctx);
         let final_name = match conv.rename {
             Some(r) if !taken.contains(&r.to_lowercase()) => {
                 taken.insert(r.to_lowercase());
+                for e in ctx.colnames.iter_mut().filter(|e| sheets.contains(&e.0) && e.2 == cname) {
+                    e.2 = r.clone();
+                }
                 r
             }
             _ => cname,
         };
+        before.insert(final_name.clone(), (filled, distinct));
         out.push(Column { name: final_name, data: conv.data });
         if let Some((ename, data)) = conv.extra {
             let nm = crate::unique_name(&ename, &mut taken);
@@ -79,7 +86,7 @@ pub(crate) fn typed_table(
         let nm = crate::unique_name(&ename, &mut taken);
         out.push(Column { name: nm, data: ColumnData::Text(vals.into_iter().map(Some).collect()) });
     }
-    Table { name, sheets, role: Role::Table, columns: out, origin, issues, key: None, alt_key: None, pivot: None }
+    Table { name, sheets, role: Role::Table, columns: out, origin, issues, key: None, before, alt_key: None, pivot: None }
 }
 
 fn reject(ctx: &mut Ctx, table: &str, origin: &str, column: &str, raw: String, reason: &str) {
@@ -273,6 +280,7 @@ pub(crate) fn convert_column(
                 for &i in &big {
                     let v = vals[i].unwrap();
                     vals[i] = Some(v / 100.0);
+                    ctx.changes.push(crate::Change { table: table.to_string(), origin: origin[i].clone(), column: name.to_string(), old: crate::fmt_float(v), new: crate::fmt_float(v / 100.0), reason: "percent written as a whole number".into() });
                     issues[i].push(format!("Rescaled {name}: {} read as {}% → {}", crate::fmt_float(v), crate::fmt_float(v), crate::fmt_float(v / 100.0)));
                 }
                 ctx.notes.push(format!(

@@ -268,6 +268,10 @@ impl eframe::App for App {
                                     .on_hover_text("The values that don't fit are listed in rejected_values.csv, never silently lost.");
                                 ui.checkbox(&mut self.opts.drop_duplicates, "Remove exact duplicate rows (tables without an ID)");
                                 ui.end_row();
+                                ui.checkbox(&mut self.opts.remove_near_duplicates, "Also remove near-duplicates (same ID, 1–2 values differ)")
+                                    .on_hover_text("Off: they are kept and flagged so a person can decide. Removed rows always go to removed_rows.csv with their values.");
+                                ui.checkbox(&mut self.opts.write_excel, "Also save an Excel workbook (.xlsx) with Summary and Exceptions sheets");
+                                ui.end_row();
                                 ui.checkbox(&mut self.opts.write_csv, "Also save a CSV copy (opens in Excel)");
                                 ui.end_row();
                                 ui.horizontal(|ui| {
@@ -338,6 +342,7 @@ impl eframe::App for App {
                     for w in &res.warnings {
                         ui.colored_label(WARN, format!("⚠ {w}"));
                     }
+                    ui.label(RichText::new(format!("{} row(s) modified · {} removed · {} flagged · {} value(s) couldn't be converted", res.modified_rows, res.removed_rows, res.flagged_rows, res.rejected)).strong());
                     ui.add_space(4.0);
                     ui.label(RichText::new("Quality checks").strong());
                     for c in &res.checks {
@@ -366,6 +371,11 @@ impl eframe::App for App {
                         }
                         if ui.button("📁  Open output folder").clicked() {
                             open_in_explorer(&res.out_dir);
+                        }
+                        if let Some(x) = res.files.iter().find(|f| f.extension().map(|e| e == "xlsx").unwrap_or(false)) {
+                            if ui.button("📊  Open Excel workbook").clicked() {
+                                let _ = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(x).spawn();
+                            }
                         }
                         if ui.button("📋  Copy Parquet file path").clicked() {
                             let p = res.out_dir.join(&res.tables[0].file_name).display().to_string();

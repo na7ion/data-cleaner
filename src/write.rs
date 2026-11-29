@@ -130,6 +130,183 @@ pub(crate) fn rejected(r: &[Rejected], path: &Path) -> Result<()> {
     )
 }
 
-pub(crate) fn removed(r: &[(String, String, String)], path: &Path) -> Result<()> {
-    csv_rows(path, &["Table_or_Sheet", "Source_Row", "Why_Removed"], r.iter().map(|x| vec![x.0.clone(), x.1.clone(), x.2.clone()]))
+pub(crate) fn removed(r: &[(String, String, String, String)], path: &Path) -> Result<()> {
+    csv_rows(path, &["Table_or_Sheet", "Source_Row", "Why_Removed", "Row_Values"], r.iter().map(|x| vec![x.0.clone(), x.1.clone(), x.2.clone(), x.3.clone()]))
+}
+
+// ---------------------------------------------------------------------------
+// Excel workbook: one sheet per table + Summary, Exceptions, Removed, Changes
+// ---------------------------------------------------------------------------
+
+fn sheet_name(base: &str, taken: &mut std::collections::HashSet<String>) -> String {
+    let clean: String = base.chars().map(|c| if "[]:*?/\\".contains(c) { '_' } else { c }).collect();
+    let mut n: String = clean.chars().take(31).collect();
+    let mut k = 2;
+    while taken.contains(&n.to_lowercase()) {
+        let suffix = format!("_{k}");
+        n = clean.chars().take(31 - suffix.len()).collect::<String>() + &suffix;
+        k += 1;
+    }
+    taken.insert(n.to_lowercase());
+    n
+}
+
+fn excel_serial(d: chrono::NaiveDateTime) -> f64 {
+    let base = NaiveDate::from_ymd_opt(1899, 12, 30).unwrap().and_hms_opt(0, 0, 0).unwrap();
+    (d - base).num_seconds() as f64 / 86400.0
+}
+
+const EXCEL_MAX_ROWS: usize = 1_048_575;
+
+fn text_sheet(wb: &mut rust_xlsxwriter::Workbook, name: &str, header: &[&str], rows: &[Vec<String>], bold: &rust_xlsxwriter::Format) -> Result<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name(name)?;
+    for (c, h) in header.iter().enumerate() {
+        ws.write_string_with_format(0, c as u16, *h, bold)?;
+        ws.set_column_width(c as u16, if c == header.len() - 1 { 60 } else { 22 })?;
+    }
+    for (r, row) in rows.iter().take(EXCEL_MAX_ROWS).enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            let numeric = v.parse::<f64>().ok().filter(|_| !v.starts_with('0') || v == "0" || v.starts_with("0."));
+            match numeric {
+                Some(x) => {
+                    ws.write_number(r as u32 + 1, c as u16, x)?;
+                }
+                None => {
+                    ws.write_string(r as u32 + 1, c as u16, v)?;
+                }
+            }
+        }
+    }
+    ws.set_freeze_panes(1, 0)?;
+    if !rows.is_empty() {
+        ws.autofilter(0, 0, rows.len().min(EXCEL_MAX_ROWS) as u32, header.len() as u16 - 1)?;
+    }
+    Ok(())
+}
+
+pub(crate) struct ExcelExtras<'a> {
+    pub summary: &'a [Vec<String>],
+    pub columns: &'a [Vec<String>],
+    pub exceptions: Vec<Vec<String>>,
+    pub removed: &'a [(String, String, String, String)],
+    pub changes: &'a [crate::Change],
+    pub colnames: &'a [(String, String, String)],
+    pub mappings: &'a [Mapping],
+}
+
+pub(crate) fn excel(tables: &[Table], path: &Path, x: &ExcelExtras) -> Result<Vec<String>> {
+    use rust_xlsxwriter::{Format, Workbook};
+    let mut wb = Workbook::new();
+    let bold = Format::new().set_bold();
+    let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
+    let dt_fmt = Format::new().set_num_format("yyyy-mm-dd hh:mm:ss");
+    let mut taken = std::collections::HashSet::new();
+    let mut warnings = Vec::new();
+
+    // Summary first, so the workbook opens on the overview
+    let name = sheet_name("Summary", &mut taken);
+    text_sheet(&mut wb, &name, &["Table / item", "Rows in", "Removed", "Rows out", "Rows modified", "Rows flagged", "Notes"], x.summary, &bold)?;
+    let name = sheet_name("Columns_Before_After", &mut taken);
+    text_sheet(&mut wb, &name, &["Table", "Column", "Type after", "Filled before", "Filled after", "Distinct before", "Distinct after", "Cells changed", "Rows flagged"], x.columns, &bold)?;
+
+    for t in tables {
+        let name = sheet_name(&t.name, &mut taken);
+        let ws = wb.add_worksheet();
+        ws.set_name(&name)?;
+        for (c, col) in t.columns.iter().enumerate() {
+            ws.write_string_with_format(0, c as u16, &col.name, &bold)?;
+            ws.set_column_width(c as u16, (col.name.len() + 4).clamp(10, 40) as f64)?;
+        }
+        let n = t.rows();
+        if n > EXCEL_MAX_ROWS {
+            warnings.push(format!("{}: {n} rows is more than Excel allows; the .xlsx holds the first {EXCEL_MAX_ROWS} (Parquet and CSV have all rows).", t.name));
+        }
+        for i in 0..n.min(EXCEL_MAX_ROWS) {
+            let r = i as u32 + 1;
+            for (c, col) in t.columns.iter().enumerate() {
+                let c = c as u16;
+                match &col.data {
+                    ColumnData::Bool(v) => {
+                        if let Some(b) = v[i] {
+                            ws.write_boolean(r, c, b)?;
+                        }
+                    }
+                    ColumnData::Int(v) => {
+                        if let Some(n) = v[i] {
+                            ws.write_number(r, c, n as f64)?;
+                        }
+                    }
+                    ColumnData::Float(v) => {
+                        if let Some(n) = v[i] {
+                            ws.write_number(r, c, n)?;
+                        }
+                    }
+                    ColumnData::Date(v) => {
+                        if let Some(d) = v[i] {
+                            ws.write_number_with_format(r, c, excel_serial(d.and_hms_opt(0, 0, 0).unwrap()), &date_fmt)?;
+                        }
+                    }
+                    ColumnData::DateTime(v) => {
+                        if let Some(d) = v[i] {
+                            ws.write_number_with_format(r, c, excel_serial(d), &dt_fmt)?;
+                        }
+                    }
+                    ColumnData::Text(v) => {
+                        if let Some(s) = &v[i] {
+                            ws.write_string(r, c, s)?;
+                        }
+                    }
+                }
+            }
+        }
+        ws.set_freeze_panes(1, 0)?;
+        if n > 0 && !t.columns.is_empty() {
+            ws.autofilter(0, 0, n.min(EXCEL_MAX_ROWS) as u32, t.columns.len() as u16 - 1)?;
+        }
+    }
+
+    let name = sheet_name("Exceptions", &mut taken);
+    text_sheet(&mut wb, &name, &["Table", "Source_Row", "Severity", "Type", "Column", "Detail"], &x.exceptions, &bold)?;
+    let rows: Vec<Vec<String>> = x.removed.iter().map(|r| vec![r.0.clone(), r.1.clone(), r.2.clone(), r.3.clone()]).collect();
+    let name = sheet_name("Removed_Rows", &mut taken);
+    text_sheet(&mut wb, &name, &["Table_or_Sheet", "Source_Row", "Why_Removed", "Row_Values"], &rows, &bold)?;
+    let rows: Vec<Vec<String>> = x.changes.iter().map(|c| vec![c.table.clone(), c.origin.clone(), c.column.clone(), c.old.clone(), c.new.clone(), c.reason.clone()]).collect();
+    let name = sheet_name("Changes", &mut taken);
+    text_sheet(&mut wb, &name, &["Table", "Source_Row", "Column", "Original_Value", "New_Value", "Reason"], &rows, &bold)?;
+    let rows: Vec<Vec<String>> = x.mappings.iter().map(|m| vec![m.table.clone(), m.column.clone(), m.from.clone(), m.to.clone(), m.rows.to_string(), m.rule.clone()]).collect();
+    let name = sheet_name("Label_Changes", &mut taken);
+    text_sheet(&mut wb, &name, &["Table", "Column", "Original_Value", "Standardized_To", "Rows", "Rule"], &rows, &bold)?;
+    let rows: Vec<Vec<String>> = x.colnames.iter().map(|c| vec![c.0.clone(), c.1.clone(), c.2.clone()]).collect();
+    let name = sheet_name("Column_Names", &mut taken);
+    text_sheet(&mut wb, &name, &["Sheet", "Original_Column", "Output_Column"], &rows, &bold)?;
+
+    wb.save(path).with_context(|| format!("Could not create {} (is it open in Excel?)", path.display()))?;
+    Ok(warnings)
+}
+
+pub(crate) fn dq_rows(tables: &[Table]) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for t in tables {
+        for (i, list) in t.issues.iter().enumerate() {
+            for s in list {
+                let (kind, detail) = s.split_once(':').unwrap_or((s.as_str(), ""));
+                let (ty, col) = kind.split_once(' ').unwrap_or((kind, ""));
+                rows.push(vec![t.name.clone(), t.origin[i].clone(), crate::severity(s).label().to_string(), ty.to_string(), col.to_string(), detail.trim().to_string()]);
+            }
+        }
+    }
+    rows
+}
+
+pub(crate) fn changes(c: &[crate::Change], path: &Path) -> Result<()> {
+    csv_rows(path, &["Table", "Source_Row", "Column", "Original_Value", "New_Value", "Reason"], c.iter().map(|x| vec![x.table.clone(), x.origin.clone(), x.column.clone(), x.old.clone(), x.new.clone(), x.reason.clone()]))
+}
+
+pub(crate) fn colnames(c: &[(String, String, String)], path: &Path) -> Result<()> {
+    csv_rows(path, &["Sheet", "Original_Column", "Output_Column"], c.iter().map(|x| vec![x.0.clone(), x.1.clone(), x.2.clone()]))
+}
+
+pub(crate) fn summary_csv(header: &[&str], rows: &[Vec<String>], path: &Path) -> Result<()> {
+    csv_rows(path, header, rows.iter().cloned())
 }

@@ -21,16 +21,30 @@ The files are saved in a **PowerBI_Ready** folder next to your Excel file:
 
 | File | What it is |
 |---|---|
+| `<YourFile>_cleaned.xlsx` | **Start here.** One workbook: a *Summary* sheet (before/after), one sheet per cleaned table, plus *Exceptions*, *Removed_Rows*, *Changes*, *Label_Changes* and *Column_Names* |
 | `<Sheet>.parquet` | One file per table. Load these into Power BI. Sheets with the same columns (Jan, Feb, Mar…) are combined into one. |
-| `<Sheet>.csv` | The same data, which you can open in Excel to check it |
-| `value_mappings.csv` | Every label DataPrep changed (e.g. `APAC` became `Asia Pacific`) and why |
+| `<Sheet>.csv` | The same data as CSV |
+| `before_after_summary.csv` | Rows in, removed, rows out, rows modified and rows flagged, per table |
+| `dq_log.csv` | The exception report: one line per problem or repair (severity, type, column, detail) |
+| `removed_rows.csv` | Every row taken out (blank, total, exact duplicate), **with its values** |
+| `changes.csv` | Every changed cell: original value, new value, and why (for rollback) |
+| `column_names.csv` | Original column name → output column name |
+| `value_mappings.csv` | Every label that was changed (e.g. `APAC` → `Asia Pacific`), plus **SUGGESTED** merges that wait for your OK |
 | `rejected_values.csv` | Values that couldn't be converted (left blank, never silently lost) |
 | `claude_prompt.md` | The prompt for Claude (same as the **Copy prompt** button) |
-| `schema_summary.md` | The full report: quality checks, relationships, everything that was cleaned |
+| `schema_summary.md` | The full report: quality checks, relationships, before/after tables, everything that was cleaned |
 
-Every data table has a **DQ_Issues** column. It's blank for clean rows. Otherwise it says what was
-repaired or what looks wrong, for example *Filled Category: from Products*,
-*Corrected Quantity: -3 → 3*, or *Orphan CustomerID*.
+Your original Excel file is **never changed**. To undo everything, just use the original again;
+to undo one change, look it up in `changes.csv` or `removed_rows.csv`.
+
+Every data table gets three quality columns:
+- **DQ_Status**: *Clean*, *Repaired*, *Warning* or *Error*
+- **DQ_Issues**: problems still in the data, e.g. *Orphan CustomerID*, *Invalid Email*,
+  *Near-duplicate OrderID*, *Ambiguous Order_Date*, *Unusual Signup_Date*
+- **DQ_Repairs**: what DataPrep fixed, e.g. *Filled Category: from Products*, *Corrected Quantity: -3 → 3*
+
+**Near-duplicates** (same ID, one or two values different) are kept and flagged, not deleted.
+Tick *Also remove near-duplicates* if you have checked them.
 
 ## 2. Load into Power BI
 1. Choose **Get Data → More… → Parquet → Connect** and paste the path of each `.parquet` file.

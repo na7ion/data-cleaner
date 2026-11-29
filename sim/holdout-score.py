@@ -10,7 +10,7 @@ def check(name, what, ok, got=""):
 
 
 def tables(name):
-    return sorted(p.stem for p in (H / "output" / name).glob("*.csv") if p.stem not in ("value_mappings", "rejected_values", "dq_log", "removed_rows"))
+    return sorted(p.stem for p in (H / "output" / name).glob("*.csv") if p.stem not in ("value_mappings", "rejected_values", "dq_log", "removed_rows", "changes", "column_names", "before_after_summary"))
 
 
 def load(name, table):
@@ -58,7 +58,7 @@ for n in ("H2_line_items_many", "H3_line_items_rare"):
         m = re.search(r"(SO-\d+): a second row", truth(n)).group(1)
         rr = text(n, "removed_rows.csv")
         cancelled = [r for r in out if r["OrderID"] == m and r["Status"] == "Cancelled"]
-        check(n, "conflicting duplicate removed AND listed in removed_rows.csv (or kept and flagged)", (not cancelled and "Status" in rr) or any("Duplicate" in r.get("DQ_Issues", "") for r in cancelled), (len(cancelled), "Status" in rr))
+        check(n, "conflicting duplicate removed AND listed in removed_rows.csv (or kept and flagged)", (not cancelled and "Status" in rr) or any("duplicate" in r.get("DQ_Issues", "").lower() for r in cancelled), (len(cancelled), "Status" in rr))
 
 # H4 ---------------------------------------------------------------------------
 n = "H4_layouts_subtotals_two_tables"; t = truth(n)
@@ -92,6 +92,8 @@ secs = float(text(n, "time.txt").split("=")[1])
 check(n, "100,000 rows out", len(big) == 100000, len(big))
 check(n, "Amount total exact", total(big, "Amount") == float(re.search(r"Amount total = ([\d.]+)", t).group(1)), total(big, "Amount"))
 check(n, f"finishes in under 60 s (took {secs:.1f} s)", secs < 60, secs)
+
+exec(open("/mnt/c/Users/IT Admin/Documents/Autism/holdout-score-extra.py").read())
 
 passed = sum(1 for x in results if x[2])
 cur = None

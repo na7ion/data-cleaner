@@ -86,8 +86,10 @@ pub struct Options {
     pub blank_placeholders: bool,
     /// Drop rows labelled "Total", "Grand Total", "Europe Total", "Subtotal".
     pub drop_total_rows: bool,
-    /// Remove rows that repeat the table's business key (e.g. OrderID).
+    /// Remove rows that repeat the table's business key (e.g. OrderID) exactly.
     pub dedupe_on_key: bool,
+    /// Also remove near-duplicates (same ID, 1–2 values different). Off: they are flagged for review.
+    pub remove_near_duplicates: bool,
     /// Remove rows that are exact copies of an earlier row (tables without a key).
     pub drop_duplicates: bool,
     /// Unify label variants: case, spacing, abbreviations, plurals, "Last, First".
@@ -105,6 +107,8 @@ pub struct Options {
     pub day_first: bool,
     /// Also write a CSV copy (opens in Excel).
     pub write_csv: bool,
+    /// Also write one .xlsx workbook with every table plus Summary / Exceptions / Changes sheets.
+    pub write_excel: bool,
     /// Hide all real values in the Claude prompt (patterns / ranges only).
     pub strict_privacy: bool,
 }
@@ -118,6 +122,7 @@ impl Default for Options {
             blank_placeholders: true,
             drop_total_rows: true,
             dedupe_on_key: true,
+            remove_near_duplicates: false,
             drop_duplicates: false,
             standardize_categories: true,
             apply_suggested_merges: false,
@@ -126,6 +131,7 @@ impl Default for Options {
             coerce_mostly_numeric: true,
             day_first: false,
             write_csv: true,
+            write_excel: true,
             strict_privacy: false,
         }
     }
@@ -189,6 +195,10 @@ pub struct RunResult {
     pub flagged_rows: usize,
     /// rows DataPrep filled or corrected (DQ_Repairs)
     pub repaired_rows: usize,
+    /// rows with at least one changed value
+    pub modified_rows: usize,
+    /// rows taken out (blank, total, duplicate…) — all in removed_rows.csv
+    pub removed_rows: usize,
     pub prompt: String,
     pub files: Vec<PathBuf>,
 }
@@ -251,8 +261,24 @@ pub(crate) struct Ctx {
     pub relationships: Vec<String>,
     /// (column or *, value key, replacement) from custom_mappings.csv
     pub custom: Vec<(String, String, String)>,
-    /// rows taken out (table or sheet, source row, reason) → removed_rows.csv
-    pub removed: Vec<(String, String, String)>,
+    /// rows taken out (table or sheet, source row, reason, the row's values) → removed_rows.csv
+    pub removed: Vec<(String, String, String, String)>,
+    /// cell-level value changes → changes.csv (rollback)
+    pub changes: Vec<Change>,
+    /// (sheet, original header, output column name) → column_names.csv
+    pub colnames: Vec<(String, String, String)>,
+    /// (sheet, data rows below the header) for the before/after summary
+    pub rows_in: Vec<(String, usize)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Change {
+    pub table: String,
+    pub origin: String,
+    pub column: String,
+    pub old: String,
+    pub new: String,
+    pub reason: String,
 }
 
 impl Ctx {
@@ -269,6 +295,9 @@ impl Ctx {
             relationships: vec![],
             custom: vec![],
             removed: vec![],
+            changes: vec![],
+            colnames: vec![],
+            rows_in: vec![],
         }
     }
     pub(crate) fn applied(&mut self, what: &str, n: usize) {
@@ -447,6 +476,8 @@ pub(crate) struct Table {
     /// Data-quality issues per row (become the DQ_Issues column).
     pub issues: Vec<Vec<String>>,
     pub key: Option<usize>,
+    /// per output column: (filled cells, distinct values) before cleaning
+    pub before: HashMap<String, (usize, usize)>,
     /// a unique name column other tables refer to (Stores.Store), when they don't use the ID
     pub alt_key: Option<usize>,
     pub pivot: Option<pivot::PivotMeta>,
@@ -971,8 +1002,11 @@ fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
     let mut origin = Vec::new();
     for (i, row) in s.grid.iter().enumerate().skip(h.idx + 1) {
         let nonnull: Vec<&Cell> = row.iter().filter(|c| !c.is_null()).collect();
+        let src = format!("{}!R{}", s.name, s.excel_row(i));
+        let values = || row.iter().zip(&h.labels).filter(|(c, _)| !c.is_null()).map(|(c, l)| format!("{l}={}", c.label())).collect::<Vec<_>>().join("; ");
         if nonnull.is_empty() {
             empty += 1;
+            ctx.removed.push((s.name.clone(), src, "blank row".into(), String::new()));
             continue;
         }
         let same_as_header = row
@@ -982,6 +1016,7 @@ fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
             .all(|(c, l)| matches!(c, Cell::Text(t) if t.eq_ignore_ascii_case(l)));
         if same_as_header && nonnull.len() >= 2 {
             repeated += 1;
+            ctx.removed.push((s.name.clone(), src, "repeated header row".into(), values()));
             continue;
         }
         // a total row has a total label and little else written in it (a real row
@@ -993,7 +1028,7 @@ fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
             && (text_cells <= 2 || blanks * 2 >= row.len())
         {
             totals += 1;
-            ctx.removed.push((s.name.clone(), format!("{}!R{}", s.name, s.excel_row(i)), "total / subtotal row".into()));
+            ctx.removed.push((s.name.clone(), src, "total / subtotal row".into(), values()));
             continue;
         }
         rows.push(row.clone());
@@ -1032,6 +1067,10 @@ fn build_raw(s: &Sheet, h: &Header, ctx: &mut Ctx) -> Option<RawTable> {
             unique_name(&n, &mut taken)
         })
         .collect();
+    for (k, &j) in keep.iter().enumerate() {
+        ctx.colnames.push((s.name.clone(), h.labels[j].clone(), columns[k].clone()));
+    }
+    ctx.rows_in.push((s.name.clone(), s.grid.len().saturating_sub(h.idx + 1)));
     let rows: Vec<Vec<Cell>> = rows
         .into_iter()
         .map(|mut r| keep.iter().map(|&j| std::mem::replace(&mut r[j], Cell::Null)).collect())
@@ -1206,9 +1245,19 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
     let data_tables = tables.iter().filter(|t| t.role != Role::Report).count();
     if data_tables == 1 {
         if let Some(t) = tables.iter_mut().find(|t| t.role != Role::Report && t.sheets.len() == 1) {
+            for c in ctx.changes.iter_mut().filter(|c| c.table == t.name) {
+                c.table = "cleaned_data".into();
+            }
             t.name = "cleaned_data".into();
         }
     }
+
+    // snapshot of every value after type conversion: diffed at the end into changes.csv
+    let snapshot: HashMap<(String, String), HashMap<String, String>> = tables
+        .iter()
+        .filter(|t| t.role != Role::Report)
+        .flat_map(|t| t.columns.iter().map(move |c| ((t.name.clone(), c.name.clone()), (0..t.rows()).map(|i| (t.origin[i].clone(), c.data.display(i))).collect())))
+        .collect();
 
     // 2. standardize labels across tables (roles first, so master spellings win)
     quality::detect_keys_and_roles(&mut tables, &mut ctx);
@@ -1224,10 +1273,37 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
         quality::check_formulas(&mut tables, &mut ctx);
         quality::flag_invalid_and_outliers(&mut tables, &mut ctx);
         quality::check_date_order(&mut tables, &mut ctx);
+        quality::validate_contacts(&mut tables, &mut ctx);
+        quality::validate_dates(&mut tables, &mut ctx);
     }
     quality::drop_blank_columns(&mut tables, &mut ctx);
     pivot::reconcile(&tables, &mut ctx);
     quality::final_checks(&tables, &mut ctx);
+
+    // every changed cell, with its old value and the reason
+    let rule_of: HashMap<(&str, &str, &str), &str> = ctx.mappings.iter().map(|m| ((m.table.as_str(), m.column.as_str(), m.from.as_str()), m.rule.as_str())).collect();
+    let mut changes = Vec::new();
+    for t in tables.iter().filter(|t| t.role != Role::Report) {
+        for c in &t.columns {
+            let Some(old) = snapshot.get(&(t.name.clone(), c.name.clone())) else { continue };
+            for i in 0..t.rows() {
+                let Some(ov) = old.get(&t.origin[i]) else { continue };
+                let nv = c.data.display(i);
+                if *ov == nv {
+                    continue;
+                }
+                let reason = t.issues[i]
+                    .iter()
+                    .find(|s| s.split(':').next().map(|k| k.ends_with(&format!(" {}", c.name))).unwrap_or(false))
+                    .cloned()
+                    .or_else(|| rule_of.get(&(t.name.as_str(), c.name.as_str(), ov.as_str())).map(|r| r.to_string()))
+                    .unwrap_or_else(|| "label standardized".into());
+                changes.push(Change { table: t.name.clone(), origin: t.origin[i].clone(), column: c.name.clone(), old: ov.clone(), new: nv, reason });
+            }
+        }
+    }
+    ctx.changes.extend(changes);
+    let ba = report::before_after(&tables, &ctx);
 
     // 4. write
     let flagged_rows: usize = tables.iter().map(|t| t.issues.iter().filter(|i| i.iter().any(|s| severity(s) != Severity::Repair)).count()).sum();
@@ -1266,6 +1342,28 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
         write::rejected(&ctx.rejected, &p)?;
         files.push(p);
     }
+    if !ctx.changes.is_empty() {
+        let p = out_dir.join("changes.csv");
+        write::changes(&ctx.changes, &p)?;
+        files.push(p);
+    }
+    if !ctx.colnames.is_empty() {
+        let p = out_dir.join("column_names.csv");
+        write::colnames(&ctx.colnames, &p)?;
+        files.push(p);
+    }
+    let p = out_dir.join("before_after_summary.csv");
+    write::summary_csv(&["Table", "Rows_In", "Removed", "Rows_Out", "Rows_Modified", "Rows_Flagged", "Notes"], &ba.tables, &p)?;
+    files.push(p);
+    if opts.write_excel {
+        let stem = sheets[0].file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "data".into());
+        let p = out_dir.join(format!("{stem}_cleaned.xlsx"));
+        let outs: Vec<Table> = tables.iter().map(write::with_dq_column).collect();
+        let extras = write::ExcelExtras { summary: &ba.tables, columns: &ba.columns, exceptions: write::dq_rows(&tables), removed: &ctx.removed, changes: &ctx.changes, colnames: &ctx.colnames, mappings: &ctx.mappings };
+        let w = write::excel(&outs, &p, &extras)?;
+        ctx.warnings.extend(w);
+        files.push(p);
+    }
 
     let prompt = report::build_prompt(&summaries, &ctx, pctx, flagged_rows, repaired_rows);
     let mut res = RunResult {
@@ -1279,13 +1377,15 @@ pub fn run(sheets: &[SheetRef], opts: &Options, pctx: &PromptContext, out_dir: &
         rejected: ctx.rejected.len(),
         flagged_rows,
         repaired_rows,
+        modified_rows: ba.modified,
+        removed_rows: ba.removed,
         prompt,
         files,
     };
     let prompt_path = out_dir.join("claude_prompt.md");
     std::fs::write(&prompt_path, &res.prompt)?;
     let summary_path = out_dir.join("schema_summary.md");
-    std::fs::write(&summary_path, report::build_summary_md(&res, &ctx))?;
+    std::fs::write(&summary_path, report::build_summary_md(&res, &ctx) + &report::before_after_md(&ba))?;
     res.files.push(prompt_path);
     res.files.push(summary_path);
     Ok(res)

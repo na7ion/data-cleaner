@@ -542,3 +542,79 @@ mod tests {
         assert!(looks_personal_values(&["+63 912 345 6789", "0917-123-4567"]));
     }
 }
+
+/// Before/after numbers, shared by the report, the app and the Excel Summary sheet.
+pub(crate) struct BeforeAfter {
+    pub tables: Vec<Vec<String>>,
+    pub columns: Vec<Vec<String>>,
+    pub modified: usize,
+    pub removed: usize,
+    pub flagged: usize,
+}
+
+pub(crate) fn before_after(tables: &[Table], ctx: &Ctx) -> BeforeAfter {
+    let mut out = Vec::new();
+    let mut cols = Vec::new();
+    let (mut tot_in, mut tot_rm, mut tot_out, mut tot_mod, mut tot_flag) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for t in tables {
+        let n = t.rows();
+        let flagged = t.issues.iter().filter(|i| i.iter().any(|s| crate::severity(s) != crate::Severity::Repair)).count();
+        if t.role == crate::Role::Report {
+            out.push(vec![t.name.clone(), String::new(), String::new(), n.to_string(), String::new(), flagged.to_string(), format!("report sheet unpivoted to {n} long rows (for cross-checking)")]);
+            continue;
+        }
+        let rows_in: usize = ctx.rows_in.iter().filter(|(s, _)| t.sheets.contains(s)).map(|x| x.1).sum();
+        let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+        for r in ctx.removed.iter().filter(|r| t.sheets.contains(&r.0) || r.0 == t.name) {
+            let key = r.2.split(" of ").next().unwrap_or(&r.2).split(" as ").next().unwrap_or(&r.2).to_string();
+            *reasons.entry(key).or_default() += 1;
+        }
+        let removed: usize = reasons.values().sum();
+        let mut modified: HashSet<&str> = ctx.changes.iter().filter(|c| c.table == t.name).map(|c| c.origin.as_str()).collect();
+        for (i, iss) in t.issues.iter().enumerate() {
+            if iss.iter().any(|s| crate::severity(s) == crate::Severity::Repair) {
+                modified.insert(t.origin[i].as_str());
+            }
+        }
+        let notes = reasons.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("; ");
+        out.push(vec![t.name.clone(), rows_in.to_string(), removed.to_string(), n.to_string(), modified.len().to_string(), flagged.to_string(), if notes.is_empty() { "nothing removed".into() } else { format!("removed — {notes}") }]);
+        tot_in += rows_in;
+        tot_rm += removed;
+        tot_out += n;
+        tot_mod += modified.len();
+        tot_flag += flagged;
+        for c in &t.columns {
+            let after_filled = c.data.nonnull();
+            let after_distinct = (0..n).filter(|&i| !c.data.is_null(i)).map(|i| c.data.display(i)).collect::<HashSet<_>>().len();
+            let (bf, bd) = t.before.get(&c.name).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or(("new column".into(), "new column".into()));
+            let changed = ctx.changes.iter().filter(|x| x.table == t.name && x.column == c.name).count();
+            let flagged_c = t
+                .issues
+                .iter()
+                .filter(|iss| iss.iter().any(|s| crate::severity(s) != crate::Severity::Repair && s.split(':').next().map(|k| k.ends_with(&format!(" {}", c.name))).unwrap_or(false)))
+                .count();
+            cols.push(vec![t.name.clone(), c.name.clone(), c.data.type_label().to_string(), bf, after_filled.to_string(), bd, after_distinct.to_string(), changed.to_string(), flagged_c.to_string()]);
+        }
+    }
+    out.push(vec!["ALL DATA TABLES".into(), tot_in.to_string(), tot_rm.to_string(), tot_out.to_string(), tot_mod.to_string(), tot_flag.to_string(), format!("{} value(s) could not be converted (rejected_values.csv)", ctx.rejected.len())]);
+    BeforeAfter { tables: out, columns: cols, modified: tot_mod, removed: tot_rm, flagged: tot_flag }
+}
+
+pub(crate) fn before_after_md(ba: &BeforeAfter) -> String {
+    let mut s = String::from("\n## Before and after\n\n");
+    s.push_str(&format!(
+        "**{} row(s) modified · {} row(s) removed · {} row(s) flagged.** Every removed row is in `removed_rows.csv` (with its values) and every changed cell in `changes.csv` (old and new value).\n\n",
+        thousands(ba.modified),
+        thousands(ba.removed),
+        thousands(ba.flagged)
+    ));
+    s.push_str("| Table | Rows in | Removed | Rows out | Rows modified | Rows flagged | Notes |\n|---|---|---|---|---|---|---|\n");
+    for r in &ba.tables {
+        s.push_str(&format!("| {} |\n", r.join(" | ")));
+    }
+    s.push_str("\n| Table | Column | Type after | Filled before | Filled after | Distinct before | Distinct after | Cells changed | Rows flagged |\n|---|---|---|---|---|---|---|---|---|\n");
+    for r in &ba.columns {
+        s.push_str(&format!("| {} |\n", r.join(" | ")));
+    }
+    s
+}

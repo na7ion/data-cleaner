@@ -308,7 +308,13 @@ fn pilot_regression() -> R {
         println!("{} {}", if c.ok { "PASS" } else { "WARN" }, c.text);
     }
     let fact = "Sales_Transactions";
-    assert_eq!(res.tables.iter().find(|t| t.name == fact).unwrap().rows, 6000);
+    // 174 exact copies removed; 6 near-duplicates (same OrderID, 1–2 values different) kept and flagged
+    assert_eq!(res.tables.iter().find(|t| t.name == fact).unwrap().rows, 6006);
+    let csv = std::fs::read_to_string(out.join("Sales_Transactions.csv"))?;
+    assert_eq!(csv.matches("Near-duplicate OrderID").count(), 6);
+    let strict = Options { remove_near_duplicates: true, ..Options::default() };
+    let res_strict = run(&refs, &strict, &PromptContext::default(), &out.join("strict"))?;
+    assert_eq!(res_strict.tables.iter().find(|t| t.name == fact).unwrap().rows, 6000, "option removes them");
     assert_eq!(profile(&res, fact, "Region").distinct, 5);
     assert_eq!(profile(&res, fact, "Category").distinct, 5);
     assert_eq!(profile(&res, fact, "SalesRep").distinct, 8);
@@ -323,7 +329,12 @@ fn pilot_regression() -> R {
     assert!(!res.prompt.contains("Olivia"), "sales rep names must be masked");
     let rec = |needle: &str| res.checks.iter().find(|c| c.text.contains(needle)).map(|c| c.ok).unwrap_or(false);
     assert!(rec("Pivot_Region_x_Month vs Sales_Transactions.Revenue"), "region × month reconciliation");
-    assert!(rec("Pivot_Category_x_Quarter vs Sales_Transactions.Revenue"), "category × quarter reconciliation");
+    // by default the kept near-duplicates inflate category totals — and the check says why
+    let cat = res.checks.iter().find(|c| c.text.contains("Pivot_Category_x_Quarter vs Sales_Transactions.Revenue")).unwrap();
+    assert!(cat.ok || cat.text.contains("near-duplicate"), "{}", cat.text);
+    let rec_s = |needle: &str| res_strict.checks.iter().find(|c| c.text.contains(needle)).map(|c| c.ok).unwrap_or(false);
+    assert!(rec_s("Pivot_Region_x_Month vs Sales_Transactions.Revenue"));
+    assert!(rec_s("Pivot_Category_x_Quarter vs Sales_Transactions.Revenue"), "with near-duplicates removed the category pivot reconciles");
     let _ = std::fs::remove_dir_all(&out);
     Ok(())
 }

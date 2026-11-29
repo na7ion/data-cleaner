@@ -134,13 +134,19 @@ fn detect_alt_keys(tables: &mut [Table]) {
     }
 }
 
+/// "Col=value; Col=value" for the removed-rows log.
+fn row_values(t: &Table, i: usize) -> String {
+    t.columns.iter().filter(|c| !c.data.is_null(i)).map(|c| format!("{}={}", c.name, c.data.display(i))).collect::<Vec<_>>().join("; ")
+}
+
 pub(crate) fn dedupe(tables: &mut [Table], ctx: &mut Ctx) {
     for t in tables.iter_mut().filter(|t| t.role != Role::Report) {
         let n = t.rows();
         let mut keep = vec![true; n];
         if let (Some(k), true) = (t.key, ctx.opts.dedupe_on_key) {
             let mut first: HashMap<String, usize> = HashMap::new();
-            let (mut exact, mut conflicting, mut kept) = (0, 0, 0);
+            let (mut exact, mut conflicting, mut kept, mut near) = (0, 0, 0, 0);
+            let mut near_flag: Vec<(usize, usize, String)> = Vec::new();
             let mut flag: Vec<(usize, usize, String)> = Vec::new();
             for i in 0..n {
                 let Some(v) = key_value(&t.columns[k].data, i) else { continue };
@@ -156,11 +162,15 @@ pub(crate) fn dedupe(tables: &mut [Table], ctx: &mut Ctx) {
                         if differing.is_empty() {
                             keep[i] = false;
                             exact += 1;
-                            ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("exact copy of {}", t.origin[f])));
-                        } else if differing.len() <= 2 {
+                            ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("exact copy of {}", t.origin[f]), row_values(t, i)));
+                        } else if differing.len() <= 2 && ctx.opts.remove_near_duplicates {
                             keep[i] = false; // near-duplicate: same record with a small edit
                             conflicting += 1;
-                            ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("same {} as {} with different {} — first occurrence kept", t.columns[k].name, t.origin[f], differing.join(", "))));
+                            ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("same {} as {} with different {} — first occurrence kept", t.columns[k].name, t.origin[f], differing.join(", ")), row_values(t, i)));
+                        } else if differing.len() <= 2 {
+                            // near-duplicate: kept for a person to decide
+                            near += 1;
+                            near_flag.push((i, f, differing.join(", ")));
                         } else {
                             // many values differ: probably a separate record (e.g. a line item) — keep both
                             kept += 1;
@@ -173,6 +183,12 @@ pub(crate) fn dedupe(tables: &mut [Table], ctx: &mut Ctx) {
                 }
             }
             let kname = t.columns[k].name.clone();
+            for (i, f, cols) in &near_flag {
+                t.issues[*i].push(format!("Near-duplicate {kname}: same as {} except {cols} — kept for review (tick \"Remove near-duplicates\" to keep only the first)", t.origin[*f]));
+            }
+            if near > 0 {
+                ctx.notes.push(format!("Table '{}': {near} near-duplicate row(s) (same {kname}, 1–2 columns different) — kept and flagged for review.", t.name));
+            }
             for (i, f, cols) in &flag {
                 t.issues[*i].push(format!("Duplicate {kname}: same {kname} as {} but different {cols} — kept, check whether it is a separate record", t.origin[*f]));
             }
@@ -198,7 +214,7 @@ pub(crate) fn dedupe(tables: &mut [Table], ctx: &mut Ctx) {
                         dup += 1;
                         if ctx.opts.drop_duplicates {
                             keep[i] = false;
-                            ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("exact copy of {}", t.origin[f])));
+                            ctx.removed.push((t.name.clone(), t.origin[i].clone(), format!("exact copy of {}", t.origin[f]), row_values(t, i)));
                         } else {
                             let o = t.origin[f].clone();
                             t.issues[i].push(format!("Duplicate row: exact copy of {o} (no ID column, so it was kept)"));
@@ -809,6 +825,122 @@ pub(crate) fn check_date_order(tables: &mut [Table], ctx: &mut Ctx) {
                     t.issues[i].push(format!("Date order: {en} is before {sn}"));
                 }
                 ctx.notes.push(format!("Table '{}': {} row(s) have {en} before {sn} — flagged in DQ_Issues.", t.name, bad.len()));
+            }
+        }
+    }
+}
+
+fn valid_email(s: &str) -> bool {
+    let s = s.trim();
+    let Some((local, domain)) = s.split_once('@') else { return false };
+    let ok_chars = |x: &str, extra: &str| !x.is_empty() && x.chars().all(|c| c.is_alphanumeric() || extra.contains(c));
+    let labels: Vec<&str> = domain.split('.').collect();
+    ok_chars(local, "._%+-'")
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && labels.len() >= 2
+        && labels.iter().all(|l| ok_chars(l, "-") && !l.starts_with('-') && !l.ends_with('-'))
+        && labels.last().map(|t| t.len() >= 2 && t.chars().all(|c| c.is_alphabetic())).unwrap_or(false)
+}
+
+/// 7–15 digits, only digits / spaces / + ( ) - . and an optional extension.
+fn valid_phone(s: &str) -> bool {
+    let main = s.to_lowercase();
+    let main = main.split(['x', '#']).next().unwrap_or("").replace("ext", "");
+    let digits = main.chars().filter(|c| c.is_ascii_digit()).count();
+    let plus_ok = main.trim().find('+').map(|p| p == 0).unwrap_or(true) && main.matches('+').count() <= 1;
+    (7..=15).contains(&digits) && plus_ok && main.chars().all(|c| c.is_ascii_digit() || " +()-./".contains(c))
+}
+
+/// Email and phone columns: flag values that can't be real addresses / numbers.
+pub(crate) fn validate_contacts(tables: &mut [Table], ctx: &mut Ctx) {
+    for t in tables.iter_mut().filter(|t| t.role != Role::Report) {
+        for j in 0..t.columns.len() {
+            if !t.columns[j].data.is_text() && !t.columns[j].data.is_numeric() {
+                continue;
+            }
+            let toks = crate::report::name_tokens(&t.columns[j].name);
+            let has = |w: &[&str]| toks.iter().any(|x| w.contains(&x.as_str()));
+            let n = t.rows();
+            let vals: Vec<Option<String>> = (0..n).map(|i| if t.columns[j].data.is_null(i) { None } else { Some(t.columns[j].data.display(i)) }).collect();
+            let nn = vals.iter().flatten().count().max(1);
+            let at = vals.iter().flatten().filter(|v| v.contains('@')).count();
+            let is_email = has(&["email", "mail", "e"]) && (toks.contains(&"email".to_string()) || toks.contains(&"mail".to_string())) || at * 2 > nn;
+            let is_phone = !is_email && has(&["phone", "mobile", "cellphone", "cell", "telephone", "tel", "fax", "landline", "viber", "whatsapp"]);
+            if !is_email && !is_phone {
+                continue;
+            }
+            let name = t.columns[j].name.clone();
+            // most phone numbers in a column have the same number of digits
+            let digits = |v: &str| v.chars().filter(|c| c.is_ascii_digit()).count();
+            let mut lens: HashMap<usize, usize> = HashMap::new();
+            if is_phone {
+                for v in vals.iter().flatten().filter(|v| valid_phone(v)) {
+                    *lens.entry(digits(v)).or_default() += 1;
+                }
+            }
+            let usual: Vec<usize> = {
+                let total: usize = lens.values().sum();
+                lens.iter().filter(|(_, c)| **c * 10 >= total).map(|(l, _)| *l).collect()
+            };
+            let mut bad = 0;
+            for (i, v) in vals.iter().enumerate() {
+                let Some(v) = v else { continue };
+                let ok = if is_email { valid_email(v) } else { valid_phone(v) };
+                if !ok {
+                    t.issues[i].push(format!("Invalid {name}: '{v}' is not a valid {}", if is_email { "email address" } else { "phone number" }));
+                    bad += 1;
+                } else if is_phone && !usual.is_empty() && usual.iter().all(|l| digits(v).abs_diff(*l) > 1) {
+                    t.issues[i].push(format!("Unusual {name}: '{v}' has {} digits, most numbers here have {}", digits(v), usual.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(" or ")));
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                ctx.notes.push(format!("Table '{}', column '{name}': {bad} invalid {} flagged.", t.name, if is_email { "email address(es)" } else { "phone number(s)" }));
+            }
+        }
+    }
+}
+
+/// Dates that are probably wrong: placeholders (1900-01-01), far in the future,
+/// or decades away from the rest of the column.
+pub(crate) fn validate_dates(tables: &mut [Table], ctx: &mut Ctx) {
+    let today = chrono::Local::now().date_naive();
+    for t in tables.iter_mut().filter(|t| t.role != Role::Report) {
+        for j in 0..t.columns.len() {
+            if !t.columns[j].data.is_date() {
+                continue;
+            }
+            let name = t.columns[j].name.clone();
+            let toks = crate::report::name_tokens(&name);
+            let forward = toks.iter().any(|w| ["due", "expiry", "expiration", "expected", "plan", "planned", "target", "forecast", "end", "renewal", "maturity", "valid", "until", "deadline", "scheduled"].contains(&w.as_str()));
+            let n = t.rows();
+            let mut ds: Vec<chrono::NaiveDate> = (0..n).filter_map(|i| t.columns[j].data.date_at(i)).collect();
+            if ds.len() < 5 {
+                continue;
+            }
+            ds.sort();
+            let median = ds[ds.len() / 2];
+            let mut bad = 0;
+            for i in 0..n {
+                let Some(d) = t.columns[j].data.date_at(i) else { continue };
+                let why = if matches!((d.format("%m-%d").to_string().as_str(), d.format("%Y").to_string().as_str()), ("01-01", "1900") | ("12-30", "1899") | ("12-31", "1899") | ("01-01", "1970") | ("12-31", "9999")) {
+                    Some("looks like a placeholder date")
+                } else if !forward && d > today + chrono::Duration::days(366) {
+                    Some("is more than a year in the future")
+                } else if (d - median).num_days().abs() > 365 * 30 && !crate::report::looks_personal_name(&name) {
+                    Some("is decades away from the rest of the column")
+                } else {
+                    None
+                };
+                if let Some(w) = why {
+                    t.issues[i].push(format!("Unusual {name}: {} {w}", d.format("%Y-%m-%d")));
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                ctx.notes.push(format!("Table '{}', column '{name}': {bad} unusual date(s) flagged (placeholders, far future, or decades off).", t.name));
             }
         }
     }

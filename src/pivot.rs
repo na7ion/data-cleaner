@@ -338,6 +338,7 @@ pub(crate) fn unpivot(s: &Sheet, h: &Header, p: &PivotSheet, ctx: &mut Ctx) -> O
         origin,
         issues: vec![Vec::new(); n],
         key: None,
+        before: HashMap::new(),
         alt_key: None,
         pivot: Some(PivotMeta { title: p.title.clone(), granularity: gran, id_names, has_measure }),
     })
@@ -482,6 +483,12 @@ pub(crate) fn reconcile(tables: &[Table], ctx: &mut Ctx) {
                 "{} vs {}.{}{by} per {gname}: {matched} of {total} cells match within 0.5% ({pct:.0}%); totals differ by {diff:+.1}%{skipped}",
                 p.name, f.name, f.columns[mcol].name
             );
+            let near = f.issues.iter().filter(|i| i.iter().any(|s| s.starts_with("Near-duplicate"))).count();
+            let text = if near > 0 && pct < 95.0 {
+                format!("{text} — {near} near-duplicate row(s) were kept for review; if they are real duplicates, removing them (option \"Also remove near-duplicates\") should fix this")
+            } else {
+                text
+            };
             ctx.reconciliation.push((pct >= 95.0, text));
         }
     }

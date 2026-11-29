@@ -19,6 +19,7 @@ calamine = { version = "0.38", features = ["dates"] }
 arrow-array = "54"
 arrow-schema = "54"
 parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
+rust_xlsxwriter = "0.80"
 
 # GUI (Windows only, so the cleaning engine can also be built and tested on Linux)
 [target.'cfg(windows)'.dependencies]
@@ -26,7 +27,6 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 rfd = "0.15"
 
 [dev-dependencies]
-rust_xlsxwriter = "0.80"
 
 [profile.release]
 opt-level = 3

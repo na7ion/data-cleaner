@@ -328,6 +328,70 @@ fn h6(o: &Out, rng: &mut Rng) -> Res {
     o.save("H6_100k_rows", wb, &[format!("100,000 rows; Amount total = {:.2}; must finish in a reasonable time", r2(total))], None)
 }
 
+// H7 -------------------------------------------------------------------------
+fn h7(o: &Out, rng: &mut Rng) -> Res {
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.set_name("Customers")?;
+    hdr(ws, 0, 0, &["Customer_ID", "Full_Name", "Email", "Mobile", "Signup_Date", "Tier"])?;
+    let firsts = ["Maria", "Jose", "Ana", "Mark", "Grace", "Paolo"];
+    let lasts = ["Santos", "Reyes", "Cruz", "Garcia", "Mendoza", "Flores"];
+    let bad_emails = ["maria@", "joy.mendoza@acme", "kevin ramos@acme.ph", "@acme.ph", "ana..cruz@acme.ph"];
+    let bad_phones = ["12345", "call me", "0917-123", "++63 917 123 4567"];
+    let mut r = 1u32;
+    let (mut n_bad_email, mut n_bad_phone, mut n_bad_date) = (0, 0, 0);
+    for k in 0..200u32 {
+        let name = format!("{} {}", rng.pick(&firsts), rng.pick(&lasts));
+        let email = if k % 40 == 7 {
+            n_bad_email += 1;
+            bad_emails[(k / 40) as usize % bad_emails.len()].to_string()
+        } else {
+            format!("{}.{}{}@acme.ph", name.split(' ').next().unwrap().to_lowercase(), name.split(' ').nth(1).unwrap().to_lowercase(), k)
+        };
+        let phone = if k % 50 == 11 {
+            n_bad_phone += 1;
+            bad_phones[(k / 50) as usize % bad_phones.len()].to_string()
+        } else if k % 2 == 0 {
+            format!("+63 917 {:03} {:04}", rng.int(100, 999), rng.int(1000, 9999))
+        } else {
+            format!("0917-{:03}-{:04}", rng.int(100, 999), rng.int(1000, 9999))
+        };
+        let date = match k {
+            13 | 77 => {
+                n_bad_date += 1;
+                "1900-01-01".to_string()
+            }
+            101 => {
+                n_bad_date += 1;
+                "2099-06-30".to_string()
+            }
+            _ => format!("2024-{:02}-{:02}", rng.int(1, 12), rng.int(1, 28)),
+        };
+        let row = [format!("CU-{k:04}"), name, email, phone, date, rng.pick(&["Gold", "Silver", "Bronze"]).to_string()];
+        for (c, v) in row.iter().enumerate() {
+            ws.write_string(r, c as u16, v)?;
+        }
+        r += 1;
+        if k == 50 {
+            // near-duplicate: same customer, new mobile number
+            let mut d = row.clone();
+            d[3] = "+63 918 555 0101".into();
+            for (c, v) in d.iter().enumerate() {
+                ws.write_string(r, c as u16, v)?;
+            }
+            r += 1;
+        }
+    }
+    let truth = vec![
+        format!("{n_bad_email} invalid emails flagged (Invalid Email)"),
+        format!("{n_bad_phone} invalid mobile numbers flagged (Invalid Mobile)"),
+        format!("{n_bad_date} unusual signup dates flagged (2 placeholders 1900-01-01, 1 in 2099)"),
+        "CU-0050 appears twice with a different Mobile: both rows kept, the second flagged Near-duplicate (not deleted)".into(),
+        "201 rows in, 201 rows out".into(),
+    ];
+    o.save("H7_contacts_dates_near_duplicates", wb, &truth, None)
+}
+
 fn main() -> Res {
     let root = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "holdout".into()));
     let o = Out { root };
@@ -338,5 +402,6 @@ fn main() -> Res {
     h4(&o, &mut rng)?;
     h5(&o, &mut rng)?;
     h6(&o, &mut rng)?;
+    h7(&o, &mut rng)?;
     Ok(())
 }
